@@ -277,9 +277,10 @@ blocks future unlocks, not live mounts.
 
 The node journals device ownership in `.ublk-recovery` beside the CSI socket
 on the driver-specific hostPath. Keep this directory private and persistent
-across plugin restarts. It contains no keys. Startup resumes interrupted
-cleanup; if a mount or mapper is busy, the next publish or unpublish retries
-cleanup before reusing the volume. A child waits for the journal entry before
+across plugin restarts. It contains no keys. Startup resumes cleanup of idle
+devices. If the server exits while its target is mounted, the node keeps
+the journal and requires an explicit unpublish before replacing the device.
+A child waits for the journal entry before
 acquiring a lease. Operations on different volumes can proceed concurrently
 except during device discovery. Discovery stays blocked while an unidentified
 device child could still create a device. After a reboot, the node removes

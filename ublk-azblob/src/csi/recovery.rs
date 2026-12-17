@@ -351,6 +351,10 @@ impl Registry {
     }
 
     pub fn recover(root: &Path) -> Result<Arc<Self>> {
+        Self::recover_with_mounts(root, &mount::mounts()?)
+    }
+
+    fn recover_with_mounts(root: &Path, mounts: &[mount::MountEntry]) -> Result<Arc<Self>> {
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -365,7 +369,6 @@ impl Registry {
             dir,
             boot_id: fs::read_to_string("/proc/sys/kernel/random/boot_id")?,
         });
-        let mounts = mount::mounts()?;
         let mut pending = Vec::new();
         for entry in fs::read_dir(root)? {
             let path = entry?.path();
@@ -380,22 +383,15 @@ impl Registry {
             if p.boot_id == registry.boot_id && p.device.is_empty() {
                 registry.discovery.lock().unwrap().push((p.pid, p.started));
             }
-            let id = p.volume_id.clone();
-            let live = p.boot_id == registry.boot_id
-                && match p.live(&mounts) {
-                    Ok(mounted) => mounted,
-                    Err(e) => {
-                        warn!(volume_id = %id, error = %e, "cannot verify published volume; retaining journal");
-                        registry.restore(p);
-                        continue;
-                    }
-                };
+            // A failed child makes a mount unhealthy, not unused. Kubelet
+            // still owns the target until it explicitly requests unpublish.
+            let in_use = p.boot_id == registry.boot_id && p.in_use(mounts);
             let volume = registry.restore(p);
-            if !live {
+            if !in_use {
                 pending.push(volume);
             }
         }
-        registry.readopt_targets(mount::our_target_mounts(&mounts))?;
+        registry.readopt_targets(mount::our_target_mounts(mounts))?;
         // Keep the original per-volume guards: a delayed cleanup must never
         // reacquire by ID and tear down a later publish. Bound the number of
         // blocking workers so unrelated requests can run during recovery.
@@ -480,7 +476,7 @@ impl Registry {
 impl Operation {
     async fn cleanup(mut self) {
         let id = self.id.clone();
-        match tokio::task::spawn_blocking(move || self.teardown()).await {
+        match tokio::task::spawn_blocking(move || self.teardown_if_idle()).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
                 warn!(volume_id = %id, error = %e, "cleanup pending; will retry on next request")
@@ -525,7 +521,7 @@ impl Operation {
 
     pub fn prepare(&mut self, encrypted: bool) -> Result<()> {
         if self.record.is_some() {
-            self.teardown()?;
+            self.teardown_if_idle()?;
         }
         {
             let mut volumes = self.registry.volumes.lock().unwrap();
@@ -655,6 +651,16 @@ impl Operation {
             "target mounted without matching volume ownership"
         );
         Ok(())
+    }
+
+    // A mount can appear while background cleanup waits for a worker.
+    fn teardown_if_idle(&mut self) -> Result<()> {
+        let p = self.record.as_ref().context("missing device journal")?;
+        ensure!(
+            p.boot_id != self.registry.boot_id || !p.in_use(&mount::mounts()?),
+            "volume is still in use; unpublish before replacing the device"
+        );
+        self.teardown()
     }
 
     /// Leave the entry in place on *any* error. In particular the child must
@@ -1097,6 +1103,35 @@ mod tests {
         assert!(mapper_backing(root.path(), "vol")?.is_none());
         fs::create_dir(dm.join("dm/name"))?;
         assert!(mapper_backing(root.path(), "vol").is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn restart_retains_mounted_target_after_server_exit() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let registry = Registry::recover(root.path())?;
+        let mut volume = registry.lock("vol", "/workload").await;
+        attach_sleep(&mut volume)?;
+        let p = volume.record.as_mut().unwrap();
+        let mounts = [mount::MountEntry {
+            mountpoint: p.target.clone(),
+            source: p.device.clone(),
+            fstype: "ext4".into(),
+            super_opts: String::new(),
+        }];
+        p.stop(Duration::from_secs(5))?;
+        assert!(!p.live(&mounts)?);
+        drop(volume);
+        drop(registry);
+
+        let recovered = Registry::recover_with_mounts(root.path(), &mounts)?;
+        let retry = recovered.lock("vol", "/workload").await;
+        let retained = retry
+            .record
+            .as_ref()
+            .context("mounted volume was cleaned up")?;
+        assert!(!retained.tearing_down);
+        assert!(recovered.path("vol").is_file());
         Ok(())
     }
 
