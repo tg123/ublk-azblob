@@ -23,6 +23,8 @@ mod bloburl;
 mod coordination;
 #[cfg(feature = "csi")]
 mod csi;
+#[cfg(feature = "csi")]
+mod keys;
 mod nbd_target;
 mod ublk_target;
 
@@ -486,6 +488,10 @@ enum Command {
         size: u64,
     },
 
+    /// Release LUKS unlock secrets to approved TPMs using Azure HSM keys.
+    #[cfg(feature = "csi")]
+    KeyBroker(keys::BrokerArgs),
+
     /// Run the Kubernetes CSI driver (Container Storage Interface gRPC server).
     ///
     /// Lets a Kubernetes PersistentVolumeClaim be backed by an Azure Page Blob
@@ -554,6 +560,13 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let cli = Cli::parse();
+    // Tonic and the Azure client enable different rustls providers.
+    #[cfg(feature = "csi")]
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        rustls::crypto::ring::default_provider()
+            .install_default()
+            .map_err(|_| anyhow::anyhow!("install TLS provider"))?;
+    }
 
     // Initialize the process-wide Azure I/O gateway before any backend is built,
     // so every download/upload funnels through its bandwidth, concurrency and
@@ -590,6 +603,12 @@ async fn main() -> anyhow::Result<()> {
     }
 
     match cli.command {
+        #[cfg(feature = "csi")]
+        Command::KeyBroker(ref args) => {
+            let identity = auth::build_token_credential(&build_auth(&cli, "", None)?)?
+                .context("key-broker requires Entra authentication; use --msi in Azure")?;
+            keys::serve(args, identity).await?;
+        }
         Command::Run {
             size,
             create,

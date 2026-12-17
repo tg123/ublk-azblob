@@ -591,10 +591,23 @@ fn extract_tag_u64(segment: &str, tag: &str) -> anyhow::Result<u64> {
         .with_context(|| format!("parse <{tag}> value"))
 }
 
-#[async_trait]
-impl BlobBackend for AzurePageBlobBackend {
+impl AzurePageBlobBackend {
+    #[cfg(feature = "csi")]
+    pub(crate) async fn verify_luks_initialization(&self) -> anyhow::Result<()> {
+        let props = self.blob_client()?.get_properties(None).await?;
+        if props.metadata()?.get("ublk_encryption").map(String::as_str) != Some("luks2")
+            || !self
+                .list_page_ranges()
+                .await?
+                .is_some_and(|ranges| ranges.is_empty())
+        {
+            bail!("LUKS initialization requires a new encrypted PVC with no allocated pages");
+        }
+        Ok(())
+    }
+
     #[instrument(skip(self), fields(blob = %self.blob_name))]
-    async fn create(&self, size: u64) -> anyhow::Result<()> {
+    pub(crate) async fn provision(&self, size: u64, encrypted: bool) -> anyhow::Result<()> {
         if self.snapshot.is_some() {
             bail!("cannot create: backend targets a read-only blob snapshot");
         }
@@ -620,6 +633,11 @@ impl BlobBackend for AzurePageBlobBackend {
         // matches and fail when it differs, instead of recreating it.
         match blob_client.get_properties(None).await {
             Ok(props) => {
+                let metadata = props.metadata()?;
+                let mode = metadata.get("ublk_encryption").map(String::as_str);
+                if mode != encrypted.then_some("luks2") {
+                    bail!("existing blob has a different encryption mode; refusing to provision");
+                }
                 let existing = props.content_length()?.unwrap_or(0);
                 if existing == size {
                     trace!(size, "page blob already exists with the requested size");
@@ -643,6 +661,9 @@ impl BlobBackend for AzurePageBlobBackend {
         trace!(size, "creating page blob");
         let opts = PageBlobClientCreateOptions {
             lease_id: self.lease_id(),
+            if_none_match: Some("*".into()),
+            metadata: encrypted
+                .then(|| [("ublk_encryption".to_string(), "luks2".to_string())].into()),
             ..Default::default()
         };
         page_client
@@ -650,6 +671,13 @@ impl BlobBackend for AzurePageBlobBackend {
             .await
             .with_context(|| format!("create page blob '{}' size={size}", self.blob_name))?;
         Ok(())
+    }
+}
+
+#[async_trait]
+impl BlobBackend for AzurePageBlobBackend {
+    async fn create(&self, size: u64) -> anyhow::Result<()> {
+        self.provision(size, false).await
     }
 
     #[instrument(skip(self), fields(blob = %self.blob_name, offset, len))]
@@ -948,6 +976,37 @@ impl BlobLock for AzureBlobLock {
 #[cfg(test)]
 mod tests {
     use super::{extract_tag_u64, parse_next_marker, parse_page_ranges};
+
+    #[cfg(feature = "csi")]
+    #[tokio::test]
+    #[ignore = "requires loopback Azurite with UBLK_TEST_AZURITE_PORT and UBLK_TEST_AZURITE_KEY"]
+    async fn encrypted_provisioning_requires_unallocated_blob() -> anyhow::Result<()> {
+        use super::{AzurePageBlobBackend, BlobBackend};
+        use crate::auth::{self, AuthConfig};
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let port: u16 = std::env::var("UBLK_TEST_AZURITE_PORT")?.parse()?;
+        let auth = AuthConfig::SharedKey {
+            account_name: "ublktest".into(),
+            account_key: std::env::var("UBLK_TEST_AZURITE_KEY")?,
+        };
+        let client = auth::build_container_client(
+            &format!("http://127.0.0.1:{port}/ublktest/"),
+            "encrypted",
+            &auth,
+        )?;
+        let blob = AzurePageBlobBackend::new(client, format!("disk-{}", rand::random::<u64>()))
+            .with_page_list(auth::build_pipeline(&auth)?);
+        let size = 64 << 20;
+        blob.provision(size, true).await?;
+        blob.provision(size, true).await?;
+        assert!(blob.provision(size, false).await.is_err());
+        blob.verify_luks_initialization().await?;
+        blob.write(size - 512, bytes::Bytes::from(vec![42; 512]))
+            .await?;
+        assert!(blob.verify_luks_initialization().await.is_err());
+        blob.delete().await?;
+        Ok(())
+    }
 
     #[test]
     fn parse_next_marker_present_and_absent() {

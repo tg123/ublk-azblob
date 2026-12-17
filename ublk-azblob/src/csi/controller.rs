@@ -214,6 +214,8 @@ impl Controller for ControllerService {
             .map(|c| c.required_bytes)
             .unwrap_or(0);
         let size = round_up_512(requested.max(0) as u64);
+        let encrypted = super::encryption::enabled(&req.parameters)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
 
         // The external-provisioner injects PVC/PV metadata as parameters.
         let pvc_name = req
@@ -274,6 +276,11 @@ impl Controller for ControllerService {
             let tmpl = parse_blob_url(template_url)
                 .map_err(|e| Status::invalid_argument(format!("templateBlobUrl: {e:#}")))?;
             let read_only_mode = tmpl.snapshot.is_some();
+            if encrypted && !read_only_mode {
+                return Err(Status::invalid_argument(
+                    "encrypted templates must be immutable snapshots; writable copies need rekeying",
+                ));
+            }
             let source = build_template_backend(&self.config, &tmpl, &req.secrets)
                 .map_err(|e| Status::internal(format!("build template backend: {e:#}")))?;
             let source_size = source
@@ -289,6 +296,16 @@ impl Controller for ControllerService {
                     "CreateVolume: read-only template mount (no copy, no lease)"
                 );
                 let mut volume_context: HashMap<String, String> = HashMap::new();
+                let capacity = super::encryption::usable_size(source_size, encrypted)
+                    .map_err(|e| Status::invalid_argument(e.to_string()))?;
+                if encrypted {
+                    volume_context.insert("encryption".into(), "luks2".into());
+                    if capacity < size {
+                        return Err(Status::out_of_range(
+                            "encrypted snapshot is smaller than requested",
+                        ));
+                    }
+                }
                 volume_context.insert("account".to_string(), tmpl.account.clone());
                 volume_context.insert("container".to_string(), tmpl.container.clone());
                 volume_context.insert("blob".to_string(), tmpl.blob.clone());
@@ -329,7 +346,7 @@ impl Controller for ControllerService {
                 forward_tuning(&req.parameters, &mut volume_context);
                 return Ok(Response::new(CreateVolumeResponse {
                     volume: Some(Volume {
-                        capacity_bytes: source_size as i64,
+                        capacity_bytes: capacity as i64,
                         volume_id: make_volume_id_ro(&tmpl.account, &tmpl.container, &tmpl.blob),
                         volume_context,
                         content_source: None,
@@ -368,10 +385,16 @@ impl Controller for ControllerService {
 
         info!(name = %req.name, account = %account, container = %container, size, "CreateVolume");
 
-        let backend = build_backend(&self.config, &account, &container, &blob, &req.secrets)
-            .map_err(|e| Status::internal(format!("build backend: {e:#}")))?;
+        let capacity = size;
+        if encrypted {
+            size = super::encryption::backing_size(size)
+                .map_err(|e| Status::out_of_range(e.to_string()))?;
+        }
         if !already_created {
-            backend.create(size).await.map_err(|e| {
+            let (backend, _) =
+                build_backend_concrete(&self.config, &account, &container, &blob, &req.secrets)
+                    .map_err(|e| Status::internal(format!("build backend: {e:#}")))?;
+            backend.provision(size, encrypted).await.map_err(|e| {
                 error!(error = %format!("{e:#}"), "create page blob failed");
                 Status::internal(format!("create page blob: {e:#}"))
             })?;
@@ -382,6 +405,10 @@ impl Controller for ControllerService {
         volume_context.insert("container".to_string(), container.clone());
         volume_context.insert("blob".to_string(), blob.clone());
         volume_context.insert("account".to_string(), account.clone());
+        if encrypted {
+            volume_context.insert("encryption".into(), "luks2".into());
+            volume_context.insert("initializeLuks".into(), "true".into());
+        }
 
         // Build the account-specific endpoint for the node.
         // Template form `http://%s.host/` substitutes the account name;
@@ -435,7 +462,7 @@ impl Controller for ControllerService {
 
         Ok(Response::new(CreateVolumeResponse {
             volume: Some(Volume {
-                capacity_bytes: size as i64,
+                capacity_bytes: capacity as i64,
                 volume_id: make_volume_id(&account, &container, &blob),
                 volume_context,
                 content_source: None,

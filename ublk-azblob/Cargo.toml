@@ -76,10 +76,19 @@ libc = "0.2.186"
 # Gated behind the `csi` feature.  Pulls in a gRPC stack (tonic/prost) used to
 # implement the Container Storage Interface so a Kubernetes PVC can be backed by
 # a ublk Azure Page Blob device.  Requires `protoc` at build time.
-tonic = { version = "0.12.3", optional = true }
+tonic = { version = "0.12.3", features = ["tls-webpki-roots"], optional = true }
 prost = { version = "0.13.4", optional = true }
 prost-types = { version = "0.13.4", optional = true }
 tokio-stream = { version = "0.1.17", features = ["net"], optional = true }
+hpke = { version = "0.13", default-features = false, features = ["alloc", "x25519"], optional = true }
+rand = { version = "0.9", optional = true }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"], optional = true }
+ring = { version = "0.17", optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring"], optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+tempfile = { version = "3", optional = true }
+zeroize = { version = "1", optional = true }
 
 # ── Cluster coordination (Kubernetes Lease) ─────────────────────────────────
 # Gated behind the `coordination` feature.  The Azure blob-lease half of the
@@ -119,7 +128,11 @@ coordination = ["dep:kube", "dep:k8s-openapi"]
 # implies both `coordination` and, via the default set, `ublk`) so the node
 # side can attach block devices and guard mounts with the cluster + blob locks.
 # Opt out with `--no-default-features`.
-csi = ["dep:tonic", "dep:prost", "dep:prost-types", "dep:tokio-stream", "coordination"]
+csi = [
+    "dep:tonic", "dep:prost", "dep:prost-types", "dep:tokio-stream", "coordination",
+    "dep:hpke", "dep:rand", "dep:reqwest", "dep:ring", "dep:rustls", "dep:serde", "dep:serde_json",
+    "dep:tempfile", "dep:zeroize",
+]
 
 [dev-dependencies]
 tokio = { version = "1.52.3", features = ["full", "test-util"] }

@@ -1,0 +1,319 @@
+//! TPM-gated key release. Only the broker talks to Azure Key Vault.
+mod attestation;
+#[cfg(test)]
+mod tests;
+mod vault;
+
+mod proto {
+    tonic::include_proto!("azblob.keys.v1");
+}
+
+use anyhow::{ensure, Context, Result};
+use azure_core::credentials::TokenCredential;
+use base64::{engine::general_purpose::STANDARD, Engine};
+use hpke::{
+    aead::AesGcm256, kdf::HkdfSha256, kem::X25519HkdfSha256 as Kem, Deserializable,
+    Kem as KemTrait, OpModeR, OpModeS, Serializable,
+};
+use proto::{
+    approval_client::ApprovalClient,
+    key_broker_client::KeyBrokerClient,
+    key_broker_server::{KeyBroker, KeyBrokerServer},
+    Access, Binding, Enrollment, Proof, Reply,
+};
+use rand::TryRngCore;
+use ring::digest::{digest, SHA256};
+use serde::Deserialize;
+use std::{
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{sync::mpsc, time::timeout};
+use tokio_stream::wrappers::ReceiverStream;
+use tonic::{
+    transport::{
+        Certificate, Channel, ClientTlsConfig, Endpoint, Identity, Server, ServerTlsConfig,
+    },
+    Request, Response, Status, Streaming,
+};
+use zeroize::Zeroizing;
+
+const TIMEOUT: Duration = Duration::from_secs(60);
+const INFO: &[u8] = b"ublk-azblob/unlock/v1";
+
+#[derive(Debug, clap::Args)]
+pub struct BrokerArgs {
+    #[arg(long, default_value = "0.0.0.0:8443")]
+    listen: SocketAddr,
+    /// Versioned RSA-HSM key URL in Key Vault Premium or Managed HSM.
+    #[arg(long, env = "UBLK_HSM_KEY_ID")]
+    key_id: String,
+    #[arg(long)]
+    tls_cert: PathBuf,
+    #[arg(long)]
+    tls_key: PathBuf,
+    /// Local JSON enrollment and volume policy. Reloaded on each request.
+    #[arg(
+        long,
+        required_unless_present = "approval_grpc",
+        conflicts_with = "approval_grpc"
+    )]
+    approval_file: Option<PathBuf>,
+    /// HTTPS endpoint implementing azblob.keys.v1.Approval.
+    #[arg(long)]
+    approval_grpc: Option<String>,
+    #[arg(long, requires = "approval_grpc")]
+    approval_ca: Option<PathBuf>,
+}
+
+fn channel(url: &str, ca: Option<&Path>) -> Result<Channel> {
+    ensure!(url.starts_with("https://"), "gRPC endpoint must use HTTPS");
+    let tls = match ca {
+        Some(path) => {
+            ClientTlsConfig::new().ca_certificate(Certificate::from_pem(std::fs::read(path)?))
+        }
+        None => ClientTlsConfig::new().with_webpki_roots(),
+    };
+    Ok(Endpoint::from_shared(url.to_owned())?
+        .tls_config(tls)?
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(TIMEOUT)
+        .connect_lazy())
+}
+
+enum Approval {
+    File(PathBuf),
+    Grpc(Channel),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Rule {
+    node: String,
+    volumes: Vec<String>,
+    #[serde(default)]
+    initialize: bool,
+    ak_der: String,
+    pcr_digest: String,
+}
+
+impl Approval {
+    async fn lookup(&self, access: &Access) -> Result<Enrollment> {
+        match self {
+            Self::Grpc(channel) => Ok(ApprovalClient::new(channel.clone())
+                .lookup(access.clone())
+                .await?
+                .into_inner()),
+            Self::File(path) => {
+                let rules: Vec<Rule> = serde_json::from_slice(&tokio::fs::read(path).await?)?;
+                let mut matches = rules
+                    .iter()
+                    .filter(|r| r.node == access.node && r.volumes.contains(&access.volume));
+                let rule = matches.next().context("no matching enrollment")?;
+                ensure!(matches.next().is_none(), "ambiguous enrollment");
+                ensure!(
+                    !access.initialize || rule.initialize,
+                    "initialization not approved"
+                );
+                Ok(Enrollment {
+                    ak_der: STANDARD.decode(&rule.ak_der)?,
+                    pcr_digest: STANDARD.decode(&rule.pcr_digest)?,
+                })
+            }
+        }
+    }
+}
+
+#[tonic::async_trait]
+trait Wrapper: Send + Sync {
+    async fn wrap(&self, input: &[u8]) -> Result<Vec<u8>>;
+    async fn unwrap(&self, input: &[u8]) -> Result<Zeroizing<Vec<u8>>>;
+}
+
+struct Broker {
+    approval: Approval,
+    vault: Box<dyn Wrapper>,
+}
+
+impl Broker {
+    async fn respond(&self, nonce: &[u8], proof: Proof) -> Result<Reply> {
+        let binding = proof.binding.as_ref().context("missing binding")?;
+        let access = binding.access.as_ref().context("missing access")?;
+        ensure!(
+            !access.node.is_empty()
+                && !access.volume.is_empty()
+                && access.initialize == binding.wrapped.is_empty(),
+            "invalid request"
+        );
+        let enrollment = self.approval.lookup(access).await?;
+        let challenge = attestation::challenge(nonce, binding);
+        attestation::verify(&proof, &challenge, &enrollment)?;
+        let recipient = <Kem as KemTrait>::PublicKey::from_bytes(&binding.recipient)
+            .map_err(|_| anyhow::anyhow!("invalid recipient"))?;
+
+        // Bind the HSM envelope to the blob, not a caller-supplied label in
+        // the LUKS token. Copying a token cannot change its authorization.
+        let id = digest(&SHA256, access.volume.as_bytes());
+        let (payload, wrapped) = if access.initialize {
+            let mut payload = Zeroizing::new(vec![0; 64]);
+            payload[..32].copy_from_slice(id.as_ref());
+            rand::rngs::OsRng.try_fill_bytes(&mut payload[32..])?;
+            let wrapped = self.vault.wrap(&payload).await?;
+            (payload, wrapped)
+        } else {
+            let payload = self.vault.unwrap(&binding.wrapped).await?;
+            ensure!(
+                payload.len() == 64 && &payload[..32] == id.as_ref(),
+                "wrong volume envelope"
+            );
+            (payload, binding.wrapped.clone())
+        };
+        let (enc, ciphertext) = hpke::single_shot_seal::<AesGcm256, HkdfSha256, Kem, _>(
+            &OpModeS::Base,
+            &recipient,
+            INFO,
+            &payload[32..],
+            &challenge,
+            &mut rand::rng(),
+        )
+        .map_err(|_| anyhow::anyhow!("encrypt release"))?;
+        Ok(Reply {
+            encapsulated: enc.to_bytes().to_vec(),
+            ciphertext,
+            wrapped,
+            ..Default::default()
+        })
+    }
+}
+
+#[tonic::async_trait]
+impl KeyBroker for Arc<Broker> {
+    type ReleaseStream = ReceiverStream<Result<Reply, Status>>;
+
+    async fn release(
+        &self,
+        request: Request<Streaming<Proof>>,
+    ) -> Result<Response<Self::ReleaseStream>, Status> {
+        let mut stream = request.into_inner();
+        let nonce: [u8; 32] = rand::random();
+        let (tx, rx) = mpsc::channel(2);
+        tx.send(Ok(Reply {
+            nonce: nonce.to_vec(),
+            ..Default::default()
+        }))
+        .await
+        .map_err(|_| Status::cancelled("stream closed"))?;
+        let broker = self.clone();
+        tokio::spawn(async move {
+            let result = timeout(TIMEOUT, async {
+                let proof = stream.message().await?.context("missing quote")?;
+                broker.respond(&nonce, proof).await
+            })
+            .await;
+            let response = match result {
+                Ok(Ok(reply)) => Ok(reply),
+                Ok(Err(e)) => {
+                    tracing::warn!(error = %e, "key release denied");
+                    Err(Status::permission_denied("key release denied"))
+                }
+                Err(_) => Err(Status::deadline_exceeded("key release expired")),
+            };
+            let _ = tx.send(response).await;
+        });
+        Ok(Response::new(ReceiverStream::new(rx)))
+    }
+}
+
+pub async fn serve(args: &BrokerArgs, credential: Arc<dyn TokenCredential>) -> Result<()> {
+    let identity = Identity::from_pem(
+        std::fs::read(&args.tls_cert)?,
+        std::fs::read(&args.tls_key)?,
+    );
+    let approval = match (&args.approval_file, &args.approval_grpc) {
+        (Some(file), None) => {
+            serde_json::from_slice::<Vec<Rule>>(&std::fs::read(file)?)?;
+            Approval::File(file.clone())
+        }
+        (None, Some(url)) => Approval::Grpc(channel(url, args.approval_ca.as_deref())?),
+        _ => anyhow::bail!("configure exactly one approval provider"),
+    };
+    let vault = Box::new(vault::Vault::new(&args.key_id, credential).await?);
+    let service = KeyBrokerServer::new(Arc::new(Broker { approval, vault }))
+        .max_decoding_message_size(16 * 1024);
+    Server::builder()
+        .tls_config(ServerTlsConfig::new().identity(identity))?
+        .add_service(service)
+        .serve(args.listen)
+        .await?;
+    Ok(())
+}
+
+pub struct Unlock {
+    pub secret: Zeroizing<Vec<u8>>,
+    pub wrapped: Vec<u8>,
+}
+
+pub async fn unlock(node: String, volume: String, wrapped: Vec<u8>) -> Result<Unlock> {
+    let url =
+        std::env::var("UBLK_KEY_BROKER").context("encrypted volumes require UBLK_KEY_BROKER")?;
+    let ca = std::env::var_os("UBLK_KEY_BROKER_CA").map(PathBuf::from);
+    let handle =
+        std::env::var("UBLK_TPM_AK").context("set UBLK_TPM_AK to the enrolled TPM handle")?;
+    let access = Access {
+        node,
+        volume,
+        initialize: wrapped.is_empty(),
+    };
+    let channel = channel(&url, ca.as_deref())?;
+    timeout(TIMEOUT, exchange(channel, handle, access, wrapped)).await?
+}
+
+async fn exchange(
+    channel: Channel,
+    handle: String,
+    access: Access,
+    wrapped: Vec<u8>,
+) -> Result<Unlock> {
+    let (tx, rx) = mpsc::channel(1);
+    let mut stream = KeyBrokerClient::new(channel)
+        .release(ReceiverStream::new(rx))
+        .await?
+        .into_inner();
+    let nonce = stream.message().await?.context("missing challenge")?.nonce;
+    ensure!(nonce.len() == 32, "invalid challenge");
+    let (private, public) = Kem::gen_keypair(&mut rand::rng());
+    let binding = Binding {
+        access: Some(access),
+        recipient: public.to_bytes().to_vec(),
+        wrapped,
+    };
+    let challenge = attestation::challenge(&nonce, &binding);
+    let proof =
+        tokio::task::spawn_blocking(move || attestation::quote(&handle, &nonce, binding)).await??;
+    tx.send(proof).await.context("send TPM quote")?;
+    drop(tx);
+    let reply = stream.message().await?.context("missing release")?;
+    let enc = <Kem as KemTrait>::EncappedKey::from_bytes(&reply.encapsulated)
+        .map_err(|_| anyhow::anyhow!("invalid release key"))?;
+    let secret = Zeroizing::new(
+        hpke::single_shot_open::<AesGcm256, HkdfSha256, Kem>(
+            &OpModeR::Base,
+            &private,
+            &enc,
+            INFO,
+            &reply.ciphertext,
+            &challenge,
+        )
+        .map_err(|_| anyhow::anyhow!("invalid release ciphertext"))?,
+    );
+    ensure!(
+        secret.len() == 32 && !reply.wrapped.is_empty(),
+        "invalid release"
+    );
+    Ok(Unlock {
+        secret,
+        wrapped: reply.wrapped,
+    })
+}

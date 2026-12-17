@@ -30,6 +30,9 @@ parameters:
   csi.storage.k8s.io/node-publish-secret-name: {{ include "ublk-azblob-csi.secretName" . | quote }}
   csi.storage.k8s.io/node-publish-secret-namespace: {{ include "ublk-azblob-csi.secretNamespace" . | quote }}
   {{- with .Values.storageClass.parameters }}
+  {{- if hasKey . "encryption" }}
+  encryption: {{ .encryption | quote }}
+  {{- end }}
   {{- if .storageAccount }}
   storageAccount: {{ .storageAccount | quote }}
   {{- end }}
@@ -88,6 +91,9 @@ parameters:
   csi.storage.k8s.io/node-publish-secret-name: {{ include "ublk-azblob-csi.secretName" $ }}
   csi.storage.k8s.io/node-publish-secret-namespace: {{ include "ublk-azblob-csi.secretNamespace" $ }}
   {{- with .parameters }}
+  {{- if hasKey . "encryption" }}
+  encryption: {{ .encryption | quote }}
+  {{- end }}
   {{- if .storageAccount }}
   storageAccount: {{ .storageAccount | quote }}
   {{- end }}

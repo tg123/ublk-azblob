@@ -28,6 +28,7 @@
 //! configuration supplied to every replica via environment variables / flags.
 
 pub mod controller;
+mod encryption;
 pub mod identity;
 pub mod mount;
 pub mod node;

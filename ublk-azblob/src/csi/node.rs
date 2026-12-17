@@ -14,7 +14,6 @@ use std::time::Duration;
 use tonic::{Request, Response, Status};
 use tracing::{error, info, instrument, warn};
 
-use super::mount;
 use super::proto::node_server::Node;
 use super::proto::{
     volume_capability::AccessType, NodeExpandVolumeRequest, NodeExpandVolumeResponse,
@@ -25,6 +24,7 @@ use super::proto::{
     NodeUnstageVolumeRequest, NodeUnstageVolumeResponse,
 };
 use super::DriverConfig;
+use super::{encryption, mount};
 
 /// Default filesystem created on a freshly-provisioned volume.
 const DEFAULT_FS_TYPE: &str = "ext4";
@@ -362,14 +362,18 @@ impl Node for NodeService {
             return Err(Status::invalid_argument("target path is required"));
         }
 
+        let encrypted = encryption::enabled(&req.volume_context)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
         // Already published to this target? Treat as success (idempotent).
         if let Some(existing) = self.volumes.lock().unwrap().get(&req.volume_id) {
-            if existing.target == req.target_path {
+            if existing.target == req.target_path
+                && encrypted == existing.device.starts_with(encryption::MAPPER_PREFIX)
+            {
                 info!(volume_id = %req.volume_id, "already published; idempotent success");
                 return Ok(Response::new(NodePublishVolumeResponse {}));
             }
             return Err(Status::failed_precondition(
-                "volume already published at a different target path",
+                "volume already published with a different target or encryption mode",
             ));
         }
 
@@ -438,7 +442,7 @@ impl Node for NodeService {
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
 
-        let env = self
+        let mut env = self
             .child_env(&req.volume_context, &req.secrets, &req.volume_id)
             .map_err(|e| Status::invalid_argument(format!("{e:#}")))?;
 
@@ -480,6 +484,11 @@ impl Node for NodeService {
                 .get("overlayScratchDir")
                 .map(String::as_str)
                 .filter(|s| !s.is_empty());
+            if encrypted && scratch_base.is_none() {
+                return Err(Status::invalid_argument(
+                    "encrypted overlays require an explicit overlayScratchDir on protected local storage",
+                ));
+            }
             if let Some(base) = scratch_base {
                 let meta = std::fs::metadata(base).map_err(|e| {
                     Status::invalid_argument(format!(
@@ -504,6 +513,55 @@ impl Node for NodeService {
             .get("fromTemplate")
             .map(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes"))
             .unwrap_or(false);
+        let node_id = self.node_id.clone();
+        let config = self.config.clone();
+        let initialize = req
+            .volume_context
+            .get("initializeLuks")
+            .is_some_and(|s| s == "true");
+        if encrypted {
+            let (snapshot, account, container, blob) = super::parse_volume_id(&volume_id)
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            if node_id.is_empty()
+                || snapshot != device_read_only
+                || from_template
+                || [
+                    ("account", &account),
+                    ("container", &container),
+                    ("blob", &blob),
+                ]
+                .iter()
+                .any(|(k, v)| req.volume_context.get(*k) != Some(*v))
+            {
+                return Err(Status::invalid_argument(
+                    "invalid encrypted volume identity or template",
+                ));
+            }
+            // Never reuse a writable cache for a snapshot, or alias different snapshots.
+            let snapshot_id = req
+                .volume_context
+                .get("snapshot")
+                .map(String::as_str)
+                .unwrap_or("");
+            let cache_id = encryption::instance(&volume_id, snapshot_id);
+            env.push(("UBLK_CACHE_INSTANCE".into(), cache_id));
+            env.push(("UBLK_DISABLE_BLOB_LOCK".into(), "false".into()));
+            if initialize && !readonly {
+                let endpoint = req
+                    .volume_context
+                    .get("endpoint")
+                    .ok_or_else(|| Status::invalid_argument("missing encrypted volume endpoint"))?;
+                if *endpoint != super::account_endpoint(&config, &account) {
+                    return Err(Status::invalid_argument(
+                        "encrypted volume endpoint differs from configured storage",
+                    ));
+                }
+            }
+        } else if initialize {
+            return Err(Status::invalid_argument(
+                "initializeLuks requires encryption: luks2",
+            ));
+        }
         // Optional `fsck` pass before mounting an already-formatted, writable
         // device. Defaults to off; `true`/`preen` preens, `force` runs a full
         // check. A read-only device can't be repaired in place, so fsck is
@@ -525,6 +583,9 @@ impl Node for NodeService {
 
         // The device + filesystem work is blocking; run it off the async runtime.
         let result = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            if encrypted {
+                encryption::check_memory()?;
+            }
             // Snapshot existing devices, spawn the child, and discover the new
             // node under a global lock so concurrent publishes don't collide.
             let (mut child, device) = {
@@ -582,10 +643,61 @@ impl Node for NodeService {
                 (child, device)
             };
 
-            // Make a filesystem only on a blank device, then mount.
+            mount::drain_child_output(&mut child);
+            let raw_device = device;
+            let mut device = raw_device.clone();
+            let pid = child.id();
+            let persist = |path: &str| {
+                mount::write_volume_meta(
+                    &target,
+                    &mount::VolumeMeta {
+                        volume_id: volume_id.clone(),
+                        device: path.to_string(),
+                        pid,
+                        nbd: raw_device.starts_with("/dev/nbd"),
+                        overlay: overlay_dirs.clone(),
+                    },
+                )
+            };
+            let mut persisted = false;
             let outcome = (|| -> anyhow::Result<()> {
                 let mut formatted = false;
-                if mount::has_filesystem(&device) {
+                if encrypted {
+                    let (mapper, fresh) = encryption::open(
+                        &raw_device,
+                        &node_id,
+                        &volume_id,
+                        readonly,
+                        initialize,
+                        || {
+                            anyhow::ensure!(
+                                mount::fs_profile(&fs_type).mkfs_options.is_some(),
+                                "cannot format requested filesystem type"
+                            );
+                            // A missing header alone must not trigger a reformat.
+                            // Verify the provisioner's marker and sparsity under the child lease.
+                            let (_, account, container, blob) = super::parse_volume_id(&volume_id)?;
+                            let (backend, auth) = super::build_backend_concrete(
+                                &config,
+                                &account,
+                                &container,
+                                &blob,
+                                &req.secrets,
+                            )?;
+                            let backend =
+                                backend.with_page_list(crate::auth::build_pipeline(&auth)?);
+                            tokio::runtime::Handle::current()
+                                .block_on(backend.verify_luks_initialization())
+                        },
+                    )?;
+                    device = mapper;
+                    // Never infer permission to mkfs from a failed probe of
+                    // an existing decrypted volume.
+                    if fresh {
+                        mount::mkfs(&device, &fs_type)?;
+                        formatted = true;
+                    }
+                } else if mount::has_filesystem(&device) {
                     info!(device = %device, "existing filesystem detected; skipping mkfs");
                 } else if from_template {
                     // The blob was copied from a golden-image template, which is
@@ -608,6 +720,12 @@ impl Node for NodeService {
                 if fsck_mode != mount::FsckMode::Off && !formatted && !readonly {
                     mount::fsck(&device, &fs_type, fsck_mode)?;
                 }
+                if encrypted {
+                    // Do not publish an unlocked mapping we cannot recover and close.
+                    std::fs::create_dir_all(&target)?;
+                    persist(&device)?;
+                    persisted = true;
+                }
                 match &overlay_dirs {
                     // Ephemeral overlay: mount the immutable device read-only as
                     // the lower and stack a writable node-local upper at target.
@@ -624,29 +742,27 @@ impl Node for NodeService {
                 if let Some(dirs) = &overlay_dirs {
                     let _ = mount::umount_overlay(&target, dirs);
                 }
+                if let Err(close_err) = encryption::close(&device) {
+                    error!(%close_err, "failed to roll back encrypted mapping");
+                }
+                if persisted {
+                    mount::remove_volume_meta(&target);
+                }
                 mount::signal_pid(child.id(), libc::SIGINT);
                 let _ = child.wait();
                 return Err(e);
             }
 
-            // Keep the long-lived child's pipes drained so it can't block.
-            mount::drain_child_output(&mut child);
-            let pid = child.id();
             // Persist a recovery record beside the target so a future plugin
             // restart can re-adopt this device (see NodeService::recover).
-            let meta = mount::VolumeMeta {
-                volume_id: volume_id.clone(),
-                device: device.clone(),
-                pid,
-                nbd: device.starts_with("/dev/nbd"),
-                overlay: overlay_dirs.clone(),
-            };
-            if let Err(e) = mount::write_volume_meta(&target, &meta) {
-                warn!(
-                    error = %format!("{e:#}"),
-                    "failed to persist volume recovery metadata; \
-                     this volume will not be re-adoptable across a plugin restart"
-                );
+            if !persisted {
+                if let Err(e) = persist(&device) {
+                    warn!(
+                        error = %format!("{e:#}"),
+                        "failed to persist volume recovery metadata; \
+                         this volume will not be re-adoptable across a plugin restart"
+                    );
+                }
             }
             volumes.lock().unwrap().insert(
                 volume_id,
@@ -685,24 +801,36 @@ impl Node for NodeService {
             return Err(Status::invalid_argument("target path is required"));
         }
 
-        let published = self.volumes.lock().unwrap().remove(&req.volume_id);
+        let volumes = self.volumes.clone();
         let target = req.target_path.clone();
         let volume_id = req.volume_id.clone();
 
         let result = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-            // Always attempt to unmount the requested target (idempotent). For an
-            // overlay volume `target` is the merged overlayfs; unmounting it here
-            // is harmless and `umount_overlay` below also tears down the lower.
-            mount::umount(&target)?;
-
-            if let Some(p) = published {
-                // Overlay volumes also have a read-only lower mount and node-local
-                // scratch dirs to unmount/remove (discarding all pod-local writes).
-                if let Some(dirs) = &p.overlay {
-                    if let Err(e) = mount::umount_overlay(&target, dirs) {
-                        warn!(error = %format!("{e:#}"), "overlay teardown failed");
+            let published = volumes.lock().unwrap().remove(&volume_id);
+            let unmount = (|| -> anyhow::Result<()> {
+                if let Some(p) = &published {
+                    anyhow::ensure!(
+                        p.target == target,
+                        "unpublish target differs from live mount"
+                    );
+                    if let Some(dirs) = &p.overlay {
+                        mount::umount_overlay(&target, dirs)?;
+                    } else {
+                        mount::umount(&target)?;
                     }
+                    encryption::close(&p.device)?;
+                } else {
+                    mount::umount(&target)?;
                 }
+                Ok(())
+            })();
+            if let Err(e) = unmount {
+                if let Some(p) = published {
+                    volumes.lock().unwrap().insert(volume_id, p);
+                }
+                return Err(e);
+            }
+            if let Some(p) = published {
                 info!(device = %p.device, pid = p.pid, "stopping ublk device");
                 mount::signal_pid(p.pid, libc::SIGINT);
                 match p.child {

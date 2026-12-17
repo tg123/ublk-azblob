@@ -11,6 +11,8 @@ page blob. Written in Rust on a thin, version-pinned Azure SDK boundary.
 - **Read-only snapshots** — fan one golden image out to many pods, each with its own ephemeral overlay.
 - **Local-disk cache** — hot pages served from local SSD, with optional warm-up.
 - **Single-writer safety** — Azure blob lease, plus an optional Kubernetes lease for take-over.
+- **Optional CSI encryption** — [LUKS2 with TPM-authorized key release](deploy/chart/README.md#encrypted-csi-volumes)
+  from an Azure-hosted broker using Key Vault Premium or Managed HSM. Workers can run outside Azure.
 
 See [Architecture and design](#architecture-and-design) below for the full design.
 

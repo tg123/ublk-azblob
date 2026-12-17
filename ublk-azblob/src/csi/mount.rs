@@ -706,7 +706,7 @@ fn run(cmd: &str, args: &[&str]) -> anyhow::Result<()> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VolumeMeta {
     pub volume_id: String,
-    /// Backing device node (`/dev/nbdN` or `/dev/ublkbN`).
+    /// Device mounted by CSI (the mapper path for an encrypted volume).
     pub device: String,
     /// PID of the `ublk-azblob run` child serving the device.
     pub pid: u32,
@@ -861,7 +861,10 @@ pub fn our_target_mounts(entries: &[MountEntry]) -> Vec<String> {
         }
         let is_overlay_ours =
             e.fstype == "overlay" && e.super_opts.contains("/.ublk-overlay-lower");
-        let is_device_ours = e.source.starts_with("/dev/nbd") || e.source.starts_with("/dev/ublkb");
+        let is_device_ours = e.source.starts_with("/dev/nbd")
+            || e.source.starts_with("/dev/ublkb")
+            || e.source.starts_with(super::encryption::MAPPER_PREFIX)
+            || (e.source.starts_with("/dev/dm-") && meta_path(&e.mountpoint).is_file());
         if is_overlay_ours || is_device_ours {
             targets.push(e.mountpoint.clone());
         }

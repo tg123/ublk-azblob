@@ -19,4 +19,7 @@ fn main() {
         .build_client(false)
         .compile_protos(&["proto/csi/csi.proto"], &["proto/csi"])
         .expect("compile CSI proto (is `protoc` installed?)");
+
+    println!("cargo:rerun-if-changed=proto/broker.proto");
+    tonic_build::compile_protos("proto/broker.proto").expect("compile key broker proto");
 }
