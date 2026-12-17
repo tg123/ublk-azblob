@@ -3,6 +3,7 @@
 
 use super::{encryption, mount};
 use anyhow::{ensure, Context, Result};
+use futures::StreamExt;
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::os::unix::fs::DirBuilderExt;
@@ -26,6 +27,7 @@ struct Published {
     device: String,
     raw_device: Option<String>,
     overlay: Option<mount::OverlayDirs>,
+    scratch: Option<Vec<mount::ScratchIdentity>>,
     tearing_down: bool,
 }
 
@@ -43,7 +45,13 @@ fn mapper_backing(sys: &Path, volume: &str) -> Result<Option<PathBuf>> {
             continue;
         }
         let dm = entry.path();
-        if fs::read_to_string(dm.join("dm/name"))?.trim() != name {
+        let current = match fs::read_to_string(dm.join("dm/name")) {
+            Ok(name) => name,
+            // An unrelated mapper can be closed between readdir and open.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        if current.trim() != name {
             continue;
         }
         let mut slaves = fs::read_dir(dm.join("slaves"))?;
@@ -105,6 +113,17 @@ fn legacy_server(exe: &Path, cmd: &[u8]) -> bool {
 }
 
 impl Published {
+    fn live(&self, mounts: &[mount::MountEntry]) -> Result<bool> {
+        if self.tearing_down || self.device.is_empty() || !self.mounted(mounts)? {
+            return Ok(false);
+        }
+        if !mount::process_alive(self.pid, self.started)? {
+            return Ok(false);
+        }
+        ensure!(self.started.is_some(), "cannot verify legacy device server");
+        Ok(true)
+    }
+
     /// Check both paths before unmounting anything: kubelet can reuse a target.
     fn mounted(&self, mounts: &[mount::MountEntry]) -> Result<bool> {
         let find = |path: &str| mounts.iter().find(|m| m.mountpoint == path);
@@ -139,9 +158,10 @@ impl Published {
         } else if let Some(started) = self.started {
             mount::stop_recovered(self.pid, started, timeout)?;
         } else {
-            warn!(
-                pid = self.pid,
-                "legacy sidecar has no process identity; not signalling bare PID"
+            ensure!(
+                !mount::process_alive(self.pid, None)?,
+                "cleanup pending: refusing to signal unverified legacy PID {}",
+                self.pid
             );
         }
         Ok(())
@@ -153,12 +173,15 @@ struct Slot {
     // Visible without taking another volume's operation lock, even during
     // discovery, rollback or a slow teardown.
     target: Option<String>,
+    upper: Option<String>,
     record: Arc<AsyncMutex<Option<Published>>>,
 }
 
 pub(super) struct Registry {
     volumes: Mutex<HashMap<String, Slot>>,
-    discovery: Mutex<()>,
+    // Children that could still create an unidentified device after a
+    // discovery timeout or plugin restart. Only checked under the scan lock.
+    discovery: Mutex<Vec<(u32, Option<u64>)>>,
     stop_timeout: Duration,
     root: PathBuf,
     dir: File,
@@ -178,6 +201,7 @@ impl Drop for Operation {
             let mut volumes = self.registry.volumes.lock().unwrap();
             let slot = volumes.get_mut(&self.id).unwrap();
             slot.target = None;
+            slot.upper = None;
             // Only remove unused slots when no waiter has cloned the lock.
             if Arc::strong_count(&slot.record) == 2 {
                 volumes.remove(&self.id);
@@ -212,7 +236,12 @@ impl Registry {
         let id = p.volume_id.clone();
         let target = p.target.clone();
         let mut record = self.slot(&id).try_lock_owned().unwrap();
-        self.volumes.lock().unwrap().get_mut(&id).unwrap().target = Some(target.clone());
+        {
+            let mut volumes = self.volumes.lock().unwrap();
+            let slot = volumes.get_mut(&id).unwrap();
+            slot.target = Some(target.clone());
+            slot.upper = p.overlay.as_ref().map(|dirs| dirs.upper.clone());
+        }
         *record = Some(p);
         Operation {
             registry: self.clone(),
@@ -231,13 +260,14 @@ impl Registry {
         dir.try_lock().context("lock node recovery directory")?;
         let registry = Arc::new(Self {
             volumes: Mutex::default(),
-            discovery: Mutex::new(()),
+            discovery: Mutex::default(),
             stop_timeout: Duration::from_secs(30),
             root: root.to_owned(),
             dir,
             boot_id: fs::read_to_string("/proc/sys/kernel/random/boot_id")?,
         });
         let mounts = mount::mounts()?;
+        let mut pending = Vec::new();
         for entry in fs::read_dir(root)? {
             let path = entry?.path();
             if path.extension().is_none_or(|ext| ext != "json") {
@@ -248,29 +278,33 @@ impl Registry {
                 path == registry.path(&p.volume_id),
                 "invalid journal filename"
             );
-            if p.boot_id != registry.boot_id {
-                // Kernel mounts, processes and mappings do not survive reboot.
-                fs::remove_file(path)?;
-                continue;
+            if p.boot_id == registry.boot_id && p.device.is_empty() {
+                registry.discovery.lock().unwrap().push((p.pid, p.started));
             }
             let id = p.volume_id.clone();
-            let live = !p.tearing_down
-                && match p.mounted(&mounts) {
+            let live = p.boot_id == registry.boot_id
+                && match p.live(&mounts) {
                     Ok(mounted) => mounted,
                     Err(e) => {
-                        warn!(volume_id = %id, error = %e, "cannot verify mount ownership; retaining journal");
+                        warn!(volume_id = %id, error = %e, "cannot verify published volume; retaining journal");
                         registry.restore(p);
                         continue;
                     }
                 };
-            let mut volume = registry.restore(p);
+            let volume = registry.restore(p);
             if !live {
-                if let Err(e) = volume.teardown() {
-                    warn!(volume_id = %id, error = %e, "cleanup pending; will retry on next request");
-                }
+                pending.push(volume);
             }
         }
         registry.readopt_targets(mount::our_target_mounts(&mounts))?;
+        // Keep the original per-volume guards: a delayed cleanup must never
+        // reacquire by ID and tear down a later publish. Bound the number of
+        // blocking workers so unrelated requests can run during recovery.
+        if !pending.is_empty() {
+            // Prioritize children that gate further discovery.
+            pending.sort_by_key(|op| !op.record.as_ref().unwrap().device.is_empty());
+            tokio::spawn(futures::stream::iter(pending).for_each_concurrent(8, Operation::cleanup));
+        }
         Ok(registry)
     }
 
@@ -299,6 +333,7 @@ impl Registry {
                 raw_device,
                 target,
                 overlay: meta.overlay,
+                scratch: None,
                 tearing_down: false,
             };
             self.save(&p)?;
@@ -335,11 +370,30 @@ impl Registry {
 }
 
 impl Operation {
+    async fn cleanup(mut self) {
+        let id = self.id.clone();
+        match tokio::task::spawn_blocking(move || self.teardown()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                warn!(volume_id = %id, error = %e, "cleanup pending; will retry on next request")
+            }
+            Err(e) => warn!(volume_id = %id, error = %e, "recovery task failed"),
+        }
+    }
+
+    fn forget(&mut self) -> Result<()> {
+        self.registry.forget(&self.id)?;
+        *self.record = None;
+        let mut slots = self.registry.volumes.lock().unwrap();
+        slots.get_mut(&self.id).unwrap().upper = None;
+        Ok(())
+    }
+
     pub fn published(&self, encrypted: bool) -> Result<bool> {
         let Some(p) = self.record.as_ref() else {
             return Ok(false);
         };
-        if p.tearing_down || !p.mounted(&mount::mounts()?)? {
+        if p.boot_id != self.registry.boot_id || !p.live(&mount::mounts()?)? {
             return Ok(false);
         }
         ensure!(
@@ -382,10 +436,24 @@ impl Operation {
         encrypted: bool,
         spawn: impl FnOnce() -> Result<(Child, F)>,
     ) -> Result<String> {
-        // The before/after ublk scan and NBD selection are node-wide. On
-        // timeout, stop the undiscovered child before another scan can
-        // mistake its late-arriving device for the next volume's.
-        let _discovery = self.registry.discovery.lock().unwrap();
+        if let Some(dirs) = &overlay {
+            let mut volumes = self.registry.volumes.lock().unwrap();
+            ensure!(
+                !volumes
+                    .values()
+                    .any(|s| s.upper.as_ref() == Some(&dirs.upper)),
+                "overlay scratch already in use"
+            );
+            volumes.get_mut(&self.id).unwrap().upper = Some(dirs.upper.clone());
+        }
+        let mut discovery = self.registry.discovery.lock().unwrap();
+        for &(pid, started) in discovery.iter() {
+            ensure!(
+                !mount::process_alive(pid, started)?,
+                "discovery blocked by unidentified device child {pid}"
+            );
+        }
+        discovery.clear();
         let (child, discover) = spawn()?;
         let pid = child.id();
         let mut p = Published {
@@ -398,6 +466,7 @@ impl Operation {
             device: String::new(),
             raw_device: None,
             overlay,
+            scratch: None,
             tearing_down: false,
         };
         let result = (|| {
@@ -421,12 +490,23 @@ impl Operation {
             // No activation has been attempted yet.
             let p = self.record.as_mut().unwrap();
             p.tearing_down = true;
+            // A failed stop must not let another scan claim this child's
+            // late-arriving device. Check for exit on the next discovery.
+            if p.device.is_empty() {
+                discovery.push((p.pid, p.started));
+            }
+            drop(discovery);
             mount::drain_child_output(p.child.as_mut().unwrap());
             p.stop(self.registry.stop_timeout)?;
-            self.registry.forget(&self.id)?;
-            *self.record = None;
+            self.forget()?;
         }
         result
+    }
+
+    pub fn record_scratch(&mut self, dirs: &mount::OverlayDirs) -> Result<()> {
+        let p = self.record.as_mut().unwrap();
+        p.scratch = Some(dirs.scratch_identity()?);
+        self.registry.save(p)
     }
 
     pub fn unpublish(&mut self) -> Result<()> {
@@ -458,6 +538,14 @@ impl Operation {
     fn teardown_with(&mut self, close: impl FnOnce(&str, &str, &str) -> Result<()>) -> Result<()> {
         let id = &self.id;
         let p = self.record.as_mut().unwrap();
+        if p.boot_id != self.registry.boot_id {
+            // Only persistent scratch can survive reboot. PID, mount and
+            // mapper names may already belong to entirely different users.
+            if let Some(dirs) = &p.overlay {
+                dirs.cleanup_after_reboot(p.scratch.as_deref())?;
+            }
+            return self.forget();
+        }
         p.tearing_down = true;
         self.registry.save(p)?;
         if !p.device.is_empty() {
@@ -478,9 +566,7 @@ impl Operation {
         }
         info!(volume_id = id, pid = p.pid, "stopping device");
         p.stop(self.registry.stop_timeout)?;
-        self.registry.forget(id)?;
-        *self.record = None;
-        Ok(())
+        self.forget()
     }
 }
 
@@ -574,6 +660,7 @@ mod tests {
         assert!(error.to_string().contains("timed out stopping"));
         assert!(registry.path("vol").is_file());
         drop(volume);
+        assert_discovery_blocked(&registry).await?;
         let mut retry = registry.lock("vol", "/new").await;
         assert!(retry.unpublish().is_err());
         let child = retry.record.as_mut().unwrap().child.as_mut().unwrap();
@@ -584,6 +671,21 @@ mod tests {
         Arc::get_mut(&mut registry).unwrap().stop_timeout = Duration::from_secs(5);
         registry.lock("vol", "/new").await.unpublish()?;
         assert!(!registry.path("vol").exists());
+        let mut next = registry.lock("next", "/next").await;
+        attach_sleep(&mut next)?;
+        next.teardown()?;
+        Ok(())
+    }
+
+    async fn assert_discovery_blocked(registry: &Arc<Registry>) -> Result<()> {
+        let mut next = registry.lock("next", "/next").await;
+        next.prepare(false)?;
+        let err = next
+            .attach::<fn(&mut Child) -> Result<String>>(None, false, || {
+                panic!("spawned despite an unidentified device")
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("discovery blocked"));
         Ok(())
     }
 
@@ -643,6 +745,76 @@ mod tests {
         assert!(mapper_exists(root.path(), "vol", "/dev/nbd8").is_err());
         fs::write(dm.join("dm/uuid"), "unrelated")?;
         assert!(mapper_exists(root.path(), "vol", "/dev/nbd9").is_err());
+        fs::remove_file(dm.join("dm/name"))?;
+        assert!(mapper_backing(root.path(), "vol")?.is_none());
+        fs::create_dir(dm.join("dm/name"))?;
+        assert!(mapper_backing(root.path(), "vol").is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mounted_device_must_have_a_live_verified_server() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let registry = Registry::recover(root.path())?;
+        let mut volume = registry.lock("vol", "/new").await;
+        attach_sleep(&mut volume)?;
+        let p = volume.record.as_mut().unwrap();
+        let mounts = [mount::MountEntry {
+            mountpoint: p.target.clone(),
+            source: p.device.clone(),
+            fstype: "ext4".into(),
+            super_opts: String::new(),
+        }];
+        assert!(p.live(&mounts)?);
+        let mut child = p.child.take().unwrap();
+        assert!(p.live(&mounts)?);
+        p.started = Some(p.started.unwrap() + 1);
+        assert!(!p.live(&mounts)?);
+        p.started = None;
+        assert!(p.live(&mounts).is_err());
+        assert!(volume.teardown_with(|_, _, _| Ok(())).is_err());
+        assert!(registry.path("vol").exists());
+        assert!(child.try_wait()?.is_none());
+        child.kill()?;
+        child.wait()?;
+        volume.teardown_with(|_, _, _| Ok(()))?;
+        assert!(!registry.path("vol").exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reboot_retains_unverified_scratch_without_touching_current_resources() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let target = root.path().join("mount").to_string_lossy().into_owned();
+        let dirs = mount::overlay_dirs(&target, root.path().to_str(), "vol");
+        for dir in [&dirs.upper, &dirs.work, &dirs.lower] {
+            fs::create_dir_all(dir)?;
+        }
+        let data = Path::new(&dirs.upper).join("keep");
+        fs::write(&data, b"new owner")?;
+        let registry = Registry::recover(root.path())?;
+        let mut volume = registry.lock("vol", &target).await;
+        attach_sleep(&mut volume)?;
+        let p = volume.record.as_mut().unwrap();
+        let mut child = p.child.take().unwrap();
+        p.boot_id = "previous".into();
+        p.overlay = Some(dirs.clone());
+        registry.save(p)?;
+        drop(volume);
+        drop(registry);
+
+        let recovered = Registry::recover(root.path())?;
+        let mut retry = recovered.lock("vol", &target).await;
+        assert!(retry.unpublish().is_err());
+        assert!(recovered.path("vol").is_file());
+        assert_eq!(fs::read(&data)?, b"new owner");
+        fs::remove_dir_all(dirs.scratch_root.unwrap())?;
+        retry.unpublish()?;
+        assert!(!recovered.path("vol").exists());
+        assert!(Path::new(&dirs.lower).is_dir());
+        assert!(child.try_wait()?.is_none());
+        child.kill()?;
+        child.wait()?;
         Ok(())
     }
 
@@ -671,7 +843,7 @@ mod tests {
     #[tokio::test]
     async fn restart_reconciles_unmounted_records_without_a_target_directory() -> Result<()> {
         let root = tempfile::tempdir()?;
-        for tearing_down in [false, true] {
+        for (tearing_down, unidentified) in [(false, false), (true, false), (false, true)] {
             let registry = Registry::recover(root.path())?;
             let mut volume = registry.lock("vol", "/not-mounted").await;
             attach_sleep(&mut volume)?;
@@ -679,10 +851,24 @@ mod tests {
             if tearing_down {
                 let _ = volume.teardown_with(|_, _, _| anyhow::bail!("busy"));
             }
+            if unidentified {
+                let p = volume.record.as_mut().unwrap();
+                p.device.clear();
+                registry.save(p)?;
+            }
             drop(volume);
             drop(registry);
             let recovered = Registry::recover(root.path())?;
-            assert!(recovered.volumes.lock().unwrap().is_empty());
+            // Recovery returns with the stale guard already held. No
+            // background task has had a chance to run on this runtime yet.
+            let mut retry = Box::pin(recovered.lock("vol", "/new"));
+            assert!(futures::poll!(&mut retry).is_pending());
+            if unidentified {
+                assert_discovery_blocked(&recovered).await?;
+            }
+            let unrelated = recovered.lock("other", "/other").await;
+            drop(unrelated);
+            assert!(retry.await.record.is_none());
             assert!(!recovered.path("vol").exists());
             assert!(child.try_wait()?.is_some());
         }

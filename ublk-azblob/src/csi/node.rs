@@ -588,7 +588,8 @@ impl Node for NodeService {
                     // Ephemeral overlay: mount the immutable device read-only as
                     // the lower and stack a writable node-local upper at target.
                     Some(dirs) => {
-                        mount::mount_overlay(&device, &target, &fs_type, &mount_flags, dirs)?
+                        mount::mount_overlay(&device, &target, &fs_type, &mount_flags, dirs)?;
+                        volume.record_scratch(dirs)?;
                     }
                     None => mount::mount(&device, &target, &fs_type, &mount_flags, readonly)?,
                 }

@@ -25,14 +25,15 @@ use rand::TryRngCore;
 use ring::digest::{digest, SHA256};
 use serde::Deserialize;
 use std::{
+    collections::HashMap,
     fmt,
-    net::SocketAddr,
+    net::{IpAddr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{
-    sync::{mpsc, Semaphore},
+    sync::{mpsc, OwnedSemaphorePermit, Semaphore},
     time::{timeout, timeout_at, Instant},
 };
 use tokio_stream::wrappers::ReceiverStream;
@@ -46,6 +47,7 @@ use zeroize::Zeroizing;
 
 const TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_RELEASES: usize = 64;
+const MAX_RELEASES_PER_PEER: usize = 8;
 const MAX_STREAMS_PER_CONNECTION: u32 = 8;
 const INFO: &[u8] = b"ublk-azblob/unlock/v1";
 
@@ -171,9 +173,71 @@ struct Broker {
     approval: Approval,
     vault: Box<dyn Wrapper>,
     releases: Arc<Semaphore>,
+    peers: Mutex<HashMap<IpAddr, usize>>,
+}
+
+struct ReleasePermit {
+    broker: Arc<Broker>,
+    peer: IpAddr,
+    _global: OwnedSemaphorePermit,
+}
+
+impl Drop for ReleasePermit {
+    fn drop(&mut self) {
+        let mut peers = self.broker.peers.lock().unwrap();
+        let count = peers.get_mut(&self.peer).unwrap();
+        *count -= 1;
+        if *count == 0 {
+            peers.remove(&self.peer);
+        }
+    }
 }
 
 impl Broker {
+    fn new(approval: Approval, vault: Box<dyn Wrapper>) -> Self {
+        Self {
+            approval,
+            vault,
+            releases: Arc::new(Semaphore::new(MAX_RELEASES)),
+            peers: Mutex::default(),
+        }
+    }
+
+    fn admit(self: &Arc<Self>, remote: Option<SocketAddr>) -> Result<ReleasePermit, Status> {
+        // Use only the transport peer. Clients behind a proxy or NAT share its quota.
+        let ip = remote
+            .map(|addr| addr.ip().to_canonical())
+            .filter(|ip| !ip.is_unspecified())
+            .ok_or_else(|| Status::unauthenticated("missing peer address"))?;
+        let peer = match ip {
+            IpAddr::V4(_) => ip,
+            IpAddr::V6(addr) => {
+                // Group temporary IPv6 addresses within the same /64.
+                let [a, b, c, d, ..] = addr.segments();
+                IpAddr::V6(Ipv6Addr::new(a, b, c, d, 0, 0, 0, 0))
+            }
+        };
+
+        let mut peers = self.peers.lock().unwrap();
+        if peers.get(&peer).copied().unwrap_or_default() >= MAX_RELEASES_PER_PEER {
+            return Err(Status::resource_exhausted(
+                "too many key releases from peer",
+            ));
+        }
+        // Only insert peers after admission, so the global limit also bounds the map.
+        let global = self
+            .releases
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Status::resource_exhausted("too many active key releases"))?;
+        *peers.entry(peer).or_default() += 1;
+        Ok(ReleasePermit {
+            broker: self.clone(),
+            peer,
+            _global: global,
+        })
+    }
+
     async fn respond(&self, nonce: &[u8], proof: Proof) -> Result<Reply> {
         let binding = proof.binding.as_ref().context(Denied("missing binding"))?;
         let access = binding.access.as_ref().context(Denied("missing access"))?;
@@ -234,11 +298,7 @@ impl KeyBroker for Arc<Broker> {
         request: Request<Streaming<Proof>>,
     ) -> Result<Response<Self::ReleaseStream>, Status> {
         // The RPC returns before the proof arrives, so limit the task, not just the handler.
-        let permit = self
-            .releases
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Status::resource_exhausted("too many active key releases"))?;
+        let permit = self.admit(request.remote_addr())?;
         let mut stream = request.into_inner();
         let nonce: [u8; 32] = rand::random();
         let (tx, rx) = mpsc::channel(2);
@@ -248,16 +308,14 @@ impl KeyBroker for Arc<Broker> {
         }))
         .await
         .map_err(|_| Status::cancelled("stream closed"))?;
-        let broker = self.clone();
         tokio::spawn(async move {
-            let _permit = permit;
             let result = timeout(TIMEOUT, async {
                 let proof = stream
                     .message()
                     .await
                     .context(Denied("invalid proof"))?
                     .context(Denied("missing quote"))?;
-                broker.respond(&nonce, proof).await
+                permit.broker.respond(&nonce, proof).await
             })
             .await;
             let response = match result {
@@ -284,12 +342,8 @@ pub async fn serve(args: &BrokerArgs, credential: Arc<dyn TokenCredential>) -> R
         _ => anyhow::bail!("configure exactly one approval provider"),
     };
     let vault = Box::new(vault::Vault::new(&args.key_id, credential).await?);
-    let service = KeyBrokerServer::new(Arc::new(Broker {
-        approval,
-        vault,
-        releases: Arc::new(Semaphore::new(MAX_RELEASES)),
-    }))
-    .max_decoding_message_size(16 * 1024);
+    let service = KeyBrokerServer::new(Arc::new(Broker::new(approval, vault)))
+        .max_decoding_message_size(16 * 1024);
     Server::builder()
         .max_concurrent_streams(MAX_STREAMS_PER_CONNECTION)
         .tls_config(ServerTlsConfig::new().identity(identity))?

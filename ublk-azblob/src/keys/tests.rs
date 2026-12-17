@@ -62,15 +62,70 @@ impl Wrapper for TestVault {
     }
 }
 
+#[test]
+fn peer_quota_groups_mapped_ipv4_and_ipv6_prefixes() -> Result<()> {
+    let broker = Arc::new(Broker::new(
+        Approval::File(PathBuf::new()),
+        Box::new(TestVault),
+    ));
+    for remote in [None, Some("0.0.0.0:80".parse()?), Some("[::]:80".parse()?)] {
+        assert_eq!(
+            broker.admit(remote).err().unwrap().code(),
+            Code::Unauthenticated
+        );
+    }
+    for (peer, same, other) in [
+        ("192.0.2.1:1", "[::ffff:192.0.2.1]:2", "192.0.2.2:1"),
+        (
+            "[2001:db8::1]:1",
+            "[2001:db8::abcd]:2",
+            "[2001:db8:0:1::1]:1",
+        ),
+    ] {
+        let mut pending = Vec::new();
+        for _ in 0..MAX_RELEASES_PER_PEER {
+            pending.push(broker.admit(Some(peer.parse()?))?);
+        }
+        let busy = broker.admit(Some(same.parse()?)).err().unwrap();
+        assert_eq!(busy.code(), Code::ResourceExhausted);
+        let _other = broker.admit(Some(other.parse()?))?;
+        pending.pop();
+        let _resumed = broker.admit(Some(same.parse()?))?;
+    }
+    assert!(broker.peers.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[test]
+fn global_limit_bounds_peer_tracking() -> Result<()> {
+    let broker = Arc::new(Broker::new(
+        Approval::File(PathBuf::new()),
+        Box::new(TestVault),
+    ));
+    let mut pending = Vec::new();
+    for i in 1..=MAX_RELEASES {
+        pending.push(broker.admit(Some(format!("192.0.2.{i}:1").parse()?))?);
+    }
+    let remote = Some("198.51.100.1:1".parse()?);
+    assert_eq!(
+        broker.admit(remote).err().unwrap().code(),
+        Code::ResourceExhausted
+    );
+    assert_eq!(broker.peers.lock().unwrap().len(), MAX_RELEASES);
+    drop(pending);
+    assert!(broker.peers.lock().unwrap().is_empty());
+    broker.admit(remote)?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn release_limits_pending_proofs_across_connections_and_recovers() -> Result<()> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let endpoint = Endpoint::from_shared(format!("http://{}", listener.local_addr()?))?;
-    let broker = Arc::new(Broker {
-        approval: Approval::Grpc(endpoint.connect_lazy()),
-        vault: Box::new(TestVault),
-        releases: Arc::new(Semaphore::new(1)),
-    });
+    let broker = Arc::new(Broker::new(
+        Approval::Grpc(endpoint.connect_lazy()),
+        Box::new(TestVault),
+    ));
     let server = tokio::spawn(
         Server::builder()
             .add_service(ApprovalServer::new(TestPolicy(Enrollment::default())))
@@ -79,14 +134,20 @@ async fn release_limits_pending_proofs_across_connections_and_recovers() -> Resu
     );
     let mut first = KeyBrokerClient::new(endpoint.connect_lazy());
     let mut second = KeyBrokerClient::new(endpoint.connect_lazy());
-    let (tx, rx) = mpsc::channel(1);
-    let mut pending = first.release(ReceiverStream::new(rx)).await?.into_inner();
-    assert_eq!(pending.message().await?.unwrap().nonce.len(), 32);
-    let busy = second
-        .release(tokio_stream::empty::<Proof>())
-        .await
-        .unwrap_err();
+    let mut holds = Vec::new();
+    for _ in 0..MAX_RELEASES_PER_PEER {
+        let (tx, rx) = mpsc::channel(1);
+        let mut pending = first.release(ReceiverStream::new(rx)).await?.into_inner();
+        assert_eq!(pending.message().await?.unwrap().nonce.len(), 32);
+        holds.push((tx, pending));
+    }
+    let mut request = Request::new(tokio_stream::empty::<Proof>());
+    request
+        .metadata_mut()
+        .insert("x-forwarded-for", "192.0.2.1".parse()?);
+    let busy = second.release(request).await.unwrap_err();
     assert_eq!(busy.code(), Code::ResourceExhausted);
+    let (tx, mut pending) = holds.pop().unwrap();
     drop(tx);
     assert_eq!(
         pending.message().await.unwrap_err().code(),
@@ -138,11 +199,10 @@ async fn tpm_grpc_release() -> Result<()> {
             .as_ref()
             .to_vec(),
     };
-    let broker = Arc::new(Broker {
-        approval: Approval::Grpc(client.clone()),
-        vault: Box::new(TestVault),
-        releases: Arc::new(Semaphore::new(MAX_RELEASES)),
-    });
+    let broker = Arc::new(Broker::new(
+        Approval::Grpc(client.clone()),
+        Box::new(TestVault),
+    ));
     let server = tokio::spawn(
         Server::builder()
             .tls_config(ServerTlsConfig::new().identity(identity))?

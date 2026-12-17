@@ -182,10 +182,9 @@ impl FileCacheBackend {
     /// open time, or `None` if the backend cannot report one.  It is compared
     /// against the token recorded the last time this cache wrote the blob: a
     /// mismatch means the blob changed externally, so the resident *clean* pages
-    /// are stale and dropped (they will be re-fetched on demand).  Dirty
-    /// (unflushed) pages are this process's own pending writes and are always
-    /// kept.  When the token is `None`, validation is skipped and the cache is
-    /// trusted as before.
+    /// are stale and dropped (they will be re-fetched on demand). If dirty
+    /// pages exist, a mismatch instead fails the open without changing the
+    /// recorded token. Only backends without versioning may pass `None`.
     pub fn open(
         inner: std::sync::Arc<dyn BlobBackend>,
         cfg: FileCacheConfig,
@@ -248,10 +247,18 @@ impl FileCacheBackend {
         // Validate the resident clean pages against the backing blob's validity
         // token.  When the live token differs from the one recorded the last
         // time this cache wrote the blob, the blob was changed externally and
-        // the clean pages are stale, so drop them (dirty pages are kept and
-        // re-flushed).  When the backend cannot report a token, skip validation.
+        // the clean pages are stale. Never authorize replay on a newer blob:
+        // reacquiring its lease does not prove continuous ownership.
         if let Some(current) = &current_etag {
             if recorded_etag.as_deref() != Some(current.as_str()) {
+                if recovered_dirty > 0 {
+                    bail!(
+                        "refusing to replay {recovered_dirty} dirty pages from {}: \
+                         recorded ETag is missing or differs from the live blob; \
+                         preserve the cache for manual reconciliation",
+                        meta_path.display()
+                    );
+                }
                 let dropped =
                     drop_clean_pages(&meta, &mut present, &dirty, num_pages, HEADER_SIZE)?;
                 if dropped > 0 {
@@ -1397,9 +1404,8 @@ fn read_recorded_etag(path: &Path) -> Option<String> {
     }
 }
 
-/// Persist `etag` to `<name>.etag` (with `fsync`).  Best-effort: a failure only
-/// forces the next restart to re-fetch the clean pages (the safe direction), so
-/// it is logged rather than propagated.
+/// Persist `etag` to `<name>.etag` (with `fsync`). On failure a later
+/// restart must re-fetch clean pages or refuse to replay dirty pages.
 fn write_recorded_etag(path: &Path, etag: &str) {
     let write = || -> std::io::Result<()> {
         let f = OpenOptions::new()
@@ -2527,7 +2533,18 @@ mod tests {
         page_size: u64,
         dev_size: u64,
     ) -> (FileCacheBackend, u64) {
-        let etag = inner.etag().await.unwrap();
+        try_open_validated(inner, dir, page_size, dev_size)
+            .await
+            .unwrap()
+    }
+
+    async fn try_open_validated(
+        inner: Arc<dyn BlobBackend>,
+        dir: &Path,
+        page_size: u64,
+        dev_size: u64,
+    ) -> anyhow::Result<(FileCacheBackend, u64)> {
+        let etag = inner.etag().await?;
         FileCacheBackend::open(
             inner,
             FileCacheConfig {
@@ -2541,7 +2558,6 @@ mod tests {
             dev_size,
             etag,
         )
-        .unwrap()
     }
 
     #[tokio::test]
@@ -2622,9 +2638,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn changed_etag_keeps_dirty_pages() {
-        // An unflushed (dirty) page must survive an etag change: it is this
-        // process's own pending write and is recovered + kept, never dropped.
+    async fn changed_etag_blocks_replay_without_losing_dirty_pages() {
         let dir = tmp_dir("etag-dirty");
         let page = 4096u64;
         let mem = Arc::new(MemBackend::new(2 * page).unwrap());
@@ -2642,10 +2656,31 @@ mod tests {
                 .unwrap();
         }
 
+        // Another owner wrote after taking over the lease. A rejected open
+        // must not update the token and thereby authorize the second retry.
+        backend
+            .write(page, Bytes::from(vec![0xEF; page as usize]))
+            .await
+            .unwrap();
         backend.set_etag("etag-2");
+        for _ in 0..2 {
+            assert!(try_open_validated(backend.clone(), &dir, page, 2 * page)
+                .await
+                .is_err());
+        }
+        assert_eq!(
+            backend.read(page, page).await.unwrap(),
+            Bytes::from(vec![0xEF; page as usize])
+        );
+        assert_eq!(
+            read_recorded_etag(&dir.join("test.etag")).as_deref(),
+            Some("etag-1")
+        );
+        // Simulate reopening against the original version to inspect the
+        // preserved dirty data without replaying it to the newer version.
+        backend.set_etag("etag-1");
         let (b, recovered) = open_validated(backend.clone(), &dir, page, 2 * page).await;
         assert_eq!(recovered, 1, "the unflushed page is recovered as dirty");
-        // The dirty page is still present with its data; the clean one was dropped.
         let got = b.read(page, page).await.unwrap();
         assert_eq!(
             got,
@@ -2653,6 +2688,11 @@ mod tests {
             "dirty page data preserved across etag change"
         );
         assert_eq!(b.dirty_count().await, 1);
+        drop(b);
+        std::fs::remove_file(dir.join("test.etag")).unwrap();
+        assert!(try_open_validated(backend, &dir, page, 2 * page)
+            .await
+            .is_err());
         std::fs::remove_dir_all(&dir).ok();
     }
 

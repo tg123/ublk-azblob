@@ -293,7 +293,7 @@ enum Command {
         /// write-back buffer and Azure, forming a multi-level cache
         /// (memory → local disk → blob).  Cached pages — including unflushed
         /// *dirty* pages — survive a restart: on startup the cache is recovered
-        /// from disk and any recovered dirty pages are flushed to the blob.
+        /// from disk; dirty replay requires a lease and a matching blob ETag.
         #[arg(long, env = "UBLK_CACHE_DIR")]
         cache_dir: Option<PathBuf>,
 
@@ -760,12 +760,12 @@ async fn main() -> anyhow::Result<()> {
                 // The backing blob's ETag is the cache's validity token: if it
                 // is unchanged since the cache last wrote the blob, the locally
                 // cached clean pages are still valid and reused across this
-                // restart (read-write, not just immutable snapshots).  A read
-                // failure just disables validation for this start.
-                let current_etag = backend.etag().await.unwrap_or_else(|err| {
-                    warn!(%err, "failed to read backing blob etag; cache validation disabled this start");
-                    None
-                });
+                // restart (read-write, not just immutable snapshots). Do not
+                // open an unvalidated cache when the service is unavailable.
+                let current_etag = backend
+                    .etag()
+                    .await?
+                    .context("missing blob ETag for cache recovery")?;
                 let (cache, recovered_dirty) = FileCacheBackend::open(
                     backend,
                     FileCacheConfig {
@@ -777,13 +777,17 @@ async fn main() -> anyhow::Result<()> {
                         share_pages,
                     },
                     actual_size,
-                    current_etag,
+                    Some(current_etag),
                 )
                 .context("open local-disk cache")?;
                 let cache: Arc<dyn BlobBackend> = Arc::new(cache);
                 // Recovered dirty pages (written before a previous restart but
                 // never flushed) are pushed to the blob now that we are back up.
                 if recovered_dirty > 0 {
+                    anyhow::ensure!(
+                        guard.is_some(),
+                        "dirty cache recovery requires the blob lease"
+                    );
                     info!(
                         recovered_dirty,
                         "flushing recovered dirty cache pages to blob"

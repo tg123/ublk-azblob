@@ -391,7 +391,7 @@ pub fn open(
     let (wrapped, mkfs_pending, init) = envelope(device, may_format && !readonly, verify_blank)?;
     let key = tokio::runtime::Handle::current().block_on(keys::unlock(
         node.to_owned(),
-        volume.strip_prefix("ro:").unwrap_or(volume).to_owned(),
+        super::backing_id(volume)?.1.to_owned(),
         wrapped,
     ))?;
     initialize(device, &key, init)?;

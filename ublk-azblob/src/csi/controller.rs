@@ -288,8 +288,7 @@ impl Controller for ControllerService {
         {
             let tmpl = parse_blob_url(template_url)
                 .map_err(|e| Status::invalid_argument(format!("templateBlobUrl: {e:#}")))?;
-            let read_only_mode = tmpl.snapshot.is_some();
-            if encrypted && !read_only_mode {
+            if encrypted && tmpl.snapshot.is_none() {
                 return Err(Status::invalid_argument(
                     "encrypted templates must be immutable snapshots; writable copies need rekeying",
                 ));
@@ -301,7 +300,7 @@ impl Controller for ControllerService {
                 .await
                 .map_err(|e| Status::internal(format!("stat template blob: {e:#}")))?;
 
-            if read_only_mode {
+            if let Some(snapshot) = &tmpl.snapshot {
                 // Mount the shared golden-image blob directly, read-only, with no
                 // copy and (crucially) no coordination — many PVCs may mount it.
                 info!(
@@ -327,9 +326,7 @@ impl Controller for ControllerService {
                     format!("{}/", tmpl.service_url.trim_end_matches('/')),
                 );
                 volume_context.insert("size".to_string(), source_size.to_string());
-                if let Some(snapshot) = &tmpl.snapshot {
-                    volume_context.insert(PARAM_SNAPSHOT.to_string(), snapshot.clone());
-                }
+                volume_context.insert(PARAM_SNAPSHOT.to_string(), snapshot.clone());
                 if let Some(sas) = &tmpl.sas {
                     volume_context.insert("sasToken".to_string(), sas.clone());
                 }
@@ -357,10 +354,19 @@ impl Controller for ControllerService {
                 // Per-StorageClass tuning (e.g. cache warm-up of the immutable
                 // golden image) applies to read-only template mounts too.
                 forward_tuning(&req.parameters, &mut volume_context);
+                let volume_id = if encrypted {
+                    super::encrypted_snapshot_id(
+                        &make_volume_id(&tmpl.account, &tmpl.container, &tmpl.blob),
+                        pv_name,
+                        snapshot,
+                    )
+                } else {
+                    make_volume_id_ro(&tmpl.account, &tmpl.container, &tmpl.blob)
+                };
                 return Ok(Response::new(CreateVolumeResponse {
                     volume: Some(Volume {
                         capacity_bytes: capacity as i64,
-                        volume_id: make_volume_id_ro(&tmpl.account, &tmpl.container, &tmpl.blob),
+                        volume_id,
                         volume_context,
                         content_source: None,
                         accessible_topology: Vec::new(),

@@ -120,7 +120,9 @@ token 0 stores the HSM-wrapped envelope and a filesystem initialization flag.
 The broker binds the envelope to
 `account/container/blob`, including any slashes in the blob name. Snapshots
 share that identity and key: granting access to the key is not a snapshot-only
-permission. Restrict storage credentials separately.
+permission. Each new encrypted snapshot PVC has its own device and scratch
+identity, even if two PVCs use the same snapshot. Restrict storage credentials
+separately.
 
 #### 1. Enroll the node
 
@@ -155,8 +157,11 @@ trust self-registration. Reapprove legitimate PCR changes after boot updates.
 
 Run the same image separately from CSI, without privileged access, behind
 an endpoint supporting bidirectional gRPC and end-to-end TLS (e.g. TCP
-passthrough). Give **only the broker's** managed identity `get`, `wrapKey`
-and `unwrapKey` access to a dedicated, non-exportable RSA-HSM key. Use a
+passthrough). Preserve the source IP: each IPv4 address or IPv6 /64 shares
+eight concurrent releases across connections, including clients behind NAT
+or a proxy. The broker admits at most 64 releases at once. Give **only the
+broker's** managed identity `get`, `wrapKey` and `unwrapKey` access to a
+dedicated, non-exportable RSA-HSM key. Use a
 versioned public Azure key URL:
 
 - Key Vault Premium: `https://NAME.vault.azure.net/keys/KEY/VERSION`
@@ -177,7 +182,8 @@ ublk-azblob --msi key-broker --listen 0.0.0.0:8443 \
 Configure exactly one approval source:
 
 - **Static file:** a JSON array, read on every request. Use the Kubernetes
-  node name and the actual PV `spec.csi.volumeHandle` without `ro:`. The
+  node name and the underlying `account/container/blob`, excluding `ro:` and
+  the optional `ublk-azblob-<digest>:` snapshot instance prefix. The
   volume list uses exact matches, not patterns. Allow `initialize` only for
   first format; it defaults to false. A missing or duplicate match is denied.
 
@@ -268,7 +274,11 @@ across plugin restarts. It contains no keys. Startup resumes interrupted
 cleanup; if a mount or mapper is busy, the next publish or unpublish retries
 cleanup before reusing the volume. A child waits for the journal entry before
 acquiring a lease. Operations on different volumes can proceed concurrently
-except during device discovery.
+except during device discovery. Discovery stays blocked while an unidentified
+device child could still create a device. After a reboot, the node removes
+only scratch directories whose recorded ownership it can verify. If ownership
+cannot be established, inspect the retained journal and scratch paths before
+manually cleaning up the old data.
 
 ### Azure I/O Gateway
 

@@ -4,9 +4,11 @@
 //! `blkid`, `umount` and poll `/dev`); the node service runs them on a blocking thread.
 
 use std::collections::HashSet;
+use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, ToSocketAddrs};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -547,6 +549,100 @@ pub struct OverlayDirs {
     pub scratch_root: Option<String>,
 }
 
+#[derive(PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct ScratchIdentity {
+    dev: u64,
+    ino: u64,
+    created: Option<std::time::SystemTime>,
+}
+
+impl ScratchIdentity {
+    fn from_meta(meta: fs::Metadata) -> Self {
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            created: meta.created().ok(),
+        }
+    }
+}
+
+impl OverlayDirs {
+    fn scratch_paths(&self) -> impl Iterator<Item = &Path> {
+        [&self.upper, &self.work]
+            .into_iter()
+            .chain(&self.scratch_root)
+            .map(Path::new)
+    }
+
+    pub(super) fn scratch_identity(&self) -> anyhow::Result<Vec<ScratchIdentity>> {
+        self.scratch_paths()
+            .map(|path| Ok(ScratchIdentity::from_meta(fs::symlink_metadata(path)?)))
+            .collect()
+    }
+
+    /// Never unmount after a reboot. A path alone (including legacy records)
+    /// is not proof of ownership. Leave the journal for operator cleanup if
+    /// directories were reused or the filesystem cannot prove their identity.
+    pub(super) fn cleanup_after_reboot(
+        &self,
+        saved: Option<&[ScratchIdentity]>,
+    ) -> anyhow::Result<()> {
+        let mounts = mounts()?;
+        let mut owned = Vec::new();
+        for (i, path) in self.scratch_paths().enumerate() {
+            let dir = match fs::File::options()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .open(path)
+            {
+                Ok(dir) => dir,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            let identity = ScratchIdentity::from_meta(dir.metadata()?);
+            anyhow::ensure!(
+                identity.created.is_some()
+                    && saved.and_then(|ids| ids.get(i)) == Some(&identity)
+                    && fs::canonicalize(path)? == path,
+                "cannot verify previous-boot overlay scratch {}",
+                path.display()
+            );
+            let name = path.to_string_lossy();
+            anyhow::ensure!(
+                !name.contains([',', '\\'])
+                    && !name.contains(char::is_whitespace)
+                    && !mounts
+                        .iter()
+                        .any(|m| Path::new(&m.mountpoint).starts_with(path)
+                            || (m.fstype == "overlay" && m.super_opts.contains(name.as_ref()))),
+                "previous-boot overlay scratch may be mounted: {}",
+                path.display()
+            );
+            owned.push((path, dir, identity));
+        }
+        for (path, dir, identity) in owned {
+            // Traverse only pinned upper/work directories, never a possibly
+            // replaced pathname or an operator's entire scratch root.
+            if Some(path) != self.scratch_root.as_deref().map(Path::new) {
+                for entry in fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))? {
+                    let entry = entry?;
+                    if entry.file_type()?.is_dir() {
+                        fs::remove_dir_all(entry.path())?;
+                    } else {
+                        fs::remove_file(entry.path())?;
+                    }
+                }
+            }
+            anyhow::ensure!(
+                ScratchIdentity::from_meta(fs::symlink_metadata(path)?) == identity,
+                "overlay scratch changed during cleanup"
+            );
+            fs::remove_dir(path)?;
+        }
+        Ok(())
+    }
+}
+
 /// Sanitize a string to a filesystem-safe component (alphanumerics plus `-` and
 /// `_`), so an operator-supplied scratch base plus the volume id can't traverse
 /// paths (e.g. `..`) outside the configured scratch directory.
@@ -927,21 +1023,40 @@ pub fn check_pidfd_support() -> anyhow::Result<()> {
     pidfd_signal(&fd, 0).context("CSI node requires pidfd_send_signal")
 }
 
-/// Pin the process before checking its identity so PID reuse cannot redirect
-/// the signal. The caller has already checked that this is the same boot.
-pub fn stop_recovered(pid: u32, started: u64, timeout: Duration) -> anyhow::Result<()> {
+/// Pin the process before checking its identity. An unverified legacy PID
+/// may only be observed for exit, never signalled.
+fn process_fd(pid: u32, started: Option<u64>) -> anyhow::Result<Option<OwnedFd>> {
     let fd = match pidfd_open(pid) {
         Ok(fd) => fd,
-        Err(e) if e.raw_os_error() == Some(libc::ESRCH) => return Ok(()),
+        Err(e) if e.raw_os_error() == Some(libc::ESRCH) => return Ok(None),
         Err(e) => return Err(e.into()),
     };
-    match start_time(pid) {
-        Ok(current) if current != started => return Ok(()),
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e.into()),
+    if let Some(started) = started {
+        match start_time(pid) {
+            Ok(current) if current != started => return Ok(None),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && exited(&fd, Duration::ZERO)? => {
+                return Ok(None)
+            }
+            Err(e) => return Err(e.into()),
+        }
     }
-    signal_and_wait(fd, pid, timeout)
+    Ok(Some(fd))
+}
+
+pub fn process_alive(pid: u32, started: Option<u64>) -> anyhow::Result<bool> {
+    let Some(fd) = process_fd(pid, started)? else {
+        return Ok(false);
+    };
+    Ok(!exited(&fd, Duration::ZERO)?)
+}
+
+/// The caller has already checked that this is the same boot.
+pub fn stop_recovered(pid: u32, started: u64, timeout: Duration) -> anyhow::Result<()> {
+    if let Some(fd) = process_fd(pid, Some(started))? {
+        signal_and_wait(fd, pid, timeout)?;
+    }
+    Ok(())
 }
 
 /// A live child cannot have its PID reused until we reap it. Reap only
@@ -961,6 +1076,14 @@ fn signal_and_wait(fd: OwnedFd, pid: u32, timeout: Duration) -> anyhow::Result<(
             return Err(err.into());
         }
     }
+    anyhow::ensure!(
+        exited(&fd, timeout)?,
+        "timed out stopping device child {pid}"
+    );
+    Ok(())
+}
+
+fn exited(fd: &OwnedFd, timeout: Duration) -> anyhow::Result<bool> {
     let mut poll = libc::pollfd {
         fd: fd.as_raw_fd(),
         events: libc::POLLIN,
@@ -972,12 +1095,11 @@ fn signal_and_wait(fd: OwnedFd, pid: u32, timeout: Duration) -> anyhow::Result<(
     if rc < 0 {
         return Err(std::io::Error::last_os_error().into());
     }
-    anyhow::ensure!(rc != 0, "timed out stopping device child {pid}");
     anyhow::ensure!(
-        poll.revents & libc::POLLIN != 0,
-        "failed waiting for device child {pid} to exit"
+        rc == 0 || poll.revents & libc::POLLIN != 0,
+        "unexpected pidfd event"
     );
-    Ok(())
+    Ok(rc != 0)
 }
 
 #[cfg(test)]
@@ -1035,6 +1157,37 @@ mod tests {
             assert!(!d.starts_with("/var/lib/kubelet/pods/abc/volumes/x/pvc-1/mount/"));
             assert!(d.starts_with(parent));
         }
+    }
+
+    #[test]
+    fn reboot_cleanup_verifies_scratch_and_never_recurses_into_root() -> anyhow::Result<()> {
+        let base = tempfile::tempdir()?;
+        let dirs = overlay_dirs("/pod/mount", base.path().to_str(), "vol");
+        fs::create_dir_all(&dirs.upper)?;
+        fs::create_dir_all(&dirs.work)?;
+        let saved = dirs.scratch_identity()?;
+        let other = Path::new(dirs.scratch_root.as_ref().unwrap()).join("other");
+        fs::write(&other, "not scratch")?;
+        let old = base.path().join("old");
+        fs::rename(&dirs.upper, &old)?;
+        fs::create_dir(&dirs.upper)?;
+        let replacement = Path::new(&dirs.upper).join("keep");
+        fs::write(&replacement, "other volume")?;
+        assert!(dirs.cleanup_after_reboot(Some(&saved)).is_err());
+        assert!(replacement.is_file());
+        fs::remove_dir_all(&dirs.upper)?;
+        fs::rename(&old, &dirs.upper)?;
+        fs::write(Path::new(&dirs.upper).join("data"), "stale")?;
+        assert!(dirs.cleanup_after_reboot(Some(&saved)).is_err());
+        assert!(other.is_file());
+        fs::remove_file(other)?;
+        if saved.iter().all(|id| id.created.is_some()) {
+            dirs.cleanup_after_reboot(Some(&saved))?;
+            assert!(!Path::new(dirs.scratch_root.as_ref().unwrap()).exists());
+        } else {
+            assert!(dirs.cleanup_after_reboot(Some(&saved)).is_err());
+        }
+        Ok(())
     }
 
     #[test]

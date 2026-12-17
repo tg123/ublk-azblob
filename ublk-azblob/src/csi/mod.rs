@@ -273,13 +273,33 @@ pub fn make_volume_id_ro(account: &str, container: &str, blob: &str) -> String {
     format!("{RO_VOLUME_ID_PREFIX}{account}/{container}/{blob}")
 }
 
+/// Distinguish snapshot PVCs on a single node while keeping the underlying
+/// blob identity recoverable for key release and read-only deletion.
+fn encrypted_snapshot_id(base: &str, pv_name: &str, snapshot: &str) -> String {
+    let instance = encryption::instance(pv_name, snapshot);
+    format!("{RO_VOLUME_ID_PREFIX}{instance}:{base}")
+}
+
+fn backing_id(volume_id: &str) -> anyhow::Result<(bool, &str)> {
+    let Some(rest) = volume_id.strip_prefix(RO_VOLUME_ID_PREFIX) else {
+        return Ok((false, volume_id));
+    };
+    // A legacy blob name may contain colons. Only the account field can
+    // carry the new instance prefix, since Azure account names cannot.
+    if let Some((instance, account)) = rest.split('/').next().unwrap_or("").split_once(':') {
+        anyhow::ensure!(
+            instance.starts_with("ublk-azblob-") && !account.is_empty() && !account.contains(':'),
+            "invalid encrypted snapshot identity"
+        );
+        return Ok((true, &rest[instance.len() + 1..]));
+    }
+    Ok((true, rest))
+}
+
 /// Decode a CSI volume id produced by [`make_volume_id`] / [`make_volume_id_ro`]
 /// into `(read_only, account, container, blob)`.
 pub fn parse_volume_id(volume_id: &str) -> anyhow::Result<(bool, String, String, String)> {
-    let (read_only, rest) = match volume_id.strip_prefix(RO_VOLUME_ID_PREFIX) {
-        Some(rest) => (true, rest),
-        None => (false, volume_id),
-    };
+    let (read_only, rest) = backing_id(volume_id)?;
     let mut parts = rest.splitn(3, '/');
     let account = parts.next().unwrap_or("");
     let container = parts.next().unwrap_or("");
@@ -627,6 +647,20 @@ mod tests {
         assert_eq!(a, "acct");
         assert_eq!(c, "cont");
         assert_eq!(b, "golden/img.vhd");
+    }
+
+    #[test]
+    fn encrypted_snapshot_handles_distinguish_pvcs_but_share_the_key() {
+        let base = "acct/cont/golden:one/disk";
+        let id = encrypted_snapshot_id(base, "pvc-one", "snapshot-1");
+        assert_eq!(id, encrypted_snapshot_id(base, "pvc-one", "snapshot-1"));
+        assert_ne!(id, encrypted_snapshot_id(base, "pvc-one", "snapshot-2"));
+        assert_ne!(id, encrypted_snapshot_id(base, "pvc-two", "snapshot-1"));
+        assert_eq!(backing_id(&id).unwrap(), (true, base));
+        assert_eq!(
+            parse_volume_id(&id).unwrap(),
+            parse_volume_id(&format!("ro:{base}")).unwrap()
+        );
     }
 
     #[test]
