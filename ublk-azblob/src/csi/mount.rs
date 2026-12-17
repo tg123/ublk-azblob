@@ -4,10 +4,14 @@
 //! `blkid`, `umount` and poll `/dev`); the node service runs them on a blocking thread.
 
 use std::collections::HashSet;
-use std::io::Read;
+use std::fs;
+use std::io::{Read, Write};
 use std::net::{TcpListener, ToSocketAddrs};
-use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context as _};
@@ -114,9 +118,10 @@ pub fn spawn_device(
     let exe = std::env::current_exe().context("resolve current executable")?;
     let mut cmd = Command::new(exe);
     cmd.arg("run")
+        .arg("--csi-wait-for-journal")
         .arg("--size")
         .arg(size.to_string())
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
@@ -137,6 +142,72 @@ pub fn spawn_device(
         "spawned device process"
     );
     Ok(child)
+}
+
+/// A restarted plugin can poll a pidfd but cannot reap the original child
+/// to get its exit status. Absence of a result is not evidence of failure.
+pub struct ShutdownReceipt(pub(super) PathBuf);
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ShutdownOutcome {
+    Flushed,
+    Failed,
+    Interrupted,
+}
+
+impl ShutdownReceipt {
+    pub fn complete(self) -> anyhow::Result<()> {
+        self.record(b"flushed\n")
+    }
+
+    pub fn failed(&self) -> anyhow::Result<()> {
+        self.record(b"failed\n")
+    }
+
+    fn record(&self, outcome: &[u8]) -> anyhow::Result<()> {
+        let dir = self.0.parent().context("missing receipt directory")?;
+        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        file.write_all(outcome)?;
+        file.as_file().sync_all()?;
+        file.persist_noclobber(&self.0)?;
+        fs::File::open(dir)?.sync_all()?;
+        Ok(())
+    }
+
+    pub(super) fn outcome(&self) -> anyhow::Result<ShutdownOutcome> {
+        match fs::read(&self.0) {
+            Ok(bytes) if bytes == b"flushed\n" => Ok(ShutdownOutcome::Flushed),
+            Ok(bytes) if bytes == b"failed\n" => Ok(ShutdownOutcome::Failed),
+            Ok(_) => bail!("invalid CSI device shutdown receipt"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(ShutdownOutcome::Interrupted),
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+/// EOF before the full gate message means the node plugin died before
+/// releasing this process. Do not acquire a lease or create a device.
+pub fn wait_for_journal(mut input: impl Read) -> anyhow::Result<ShutdownReceipt> {
+    let mut token = [0];
+    input
+        .read_exact(&mut token)
+        .context("CSI startup gate closed")?;
+    anyhow::ensure!(token == [1], "invalid CSI startup token");
+    let mut len = [0; 2];
+    input.read_exact(&mut len)?;
+    let mut path = vec![0; u16::from_be_bytes(len) as usize];
+    anyhow::ensure!(!path.is_empty(), "missing CSI shutdown receipt path");
+    input.read_exact(&mut path)?;
+    Ok(ShutdownReceipt(std::ffi::OsString::from_vec(path).into()))
+}
+
+pub(super) fn release_device(child: &mut Child, receipt: &ShutdownReceipt) -> anyhow::Result<()> {
+    let path = receipt.0.as_os_str().as_bytes();
+    let len = u16::try_from(path.len())?;
+    let mut gate = child.stdin.take().context("missing CSI startup gate")?;
+    gate.write_all(&[1])?;
+    gate.write_all(&len.to_be_bytes())?;
+    gate.write_all(path).context("release CSI startup gate")
 }
 
 /// Wait until a `/dev/ublkbN` node appears that was not in `before`, returning
@@ -511,7 +582,7 @@ pub fn mount(
 ///     under an operator-chosen base (`overlayScratchDir`), on that base's
 ///     filesystem — not on the target's — and are pruned explicitly via
 ///     `scratch_root` on teardown so nothing leaks.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct OverlayDirs {
     /// Read-only mount point of the immutable lower filesystem.
     pub lower: String,
@@ -523,6 +594,156 @@ pub struct OverlayDirs {
     /// scratch base is used (`None` for the default hidden-sibling layout).
     /// Removed on teardown so nothing leaks on the configured filesystem.
     pub scratch_root: Option<String>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct ScratchIdentity {
+    dev: u64,
+    uuid: Option<[u8; 16]>,
+    ino: u64,
+    created: Option<std::time::SystemTime>,
+}
+
+impl ScratchIdentity {
+    fn from_dir(dir: &fs::File) -> std::io::Result<Self> {
+        let meta = dir.metadata()?;
+        // Linux FS_IOC_GETFSUUID returns struct fsuuid2 (length + 16 bytes).
+        // On older kernels or unsupported filesystems, fail closed on reboot.
+        let mut id = [0u8; 17];
+        let request = libc::_IOR::<[u8; 17]>(0x15, 0);
+        // SAFETY: dir is open and id is a writable fsuuid2-sized buffer.
+        let rc = unsafe { libc::ioctl(dir.as_raw_fd(), request, id.as_mut_ptr()) };
+        let uuid =
+            (rc == 0 && id[0] == 16 && id[1..] != [0; 16]).then(|| id[1..].try_into().unwrap());
+        Ok(Self {
+            dev: meta.dev(),
+            uuid,
+            ino: meta.ino(),
+            created: meta.created().ok(),
+        })
+    }
+
+    fn matches_after_reboot(&self, current: &Self) -> bool {
+        // st_dev can change across boots, particularly on dm and btrfs.
+        self.uuid.is_some()
+            && self.uuid == current.uuid
+            && self.ino == current.ino
+            && self.created.is_some()
+            && self.created == current.created
+    }
+}
+
+impl OverlayDirs {
+    fn scratch_paths(&self) -> impl Iterator<Item = &Path> {
+        [&self.upper, &self.work]
+            .into_iter()
+            .chain(&self.scratch_root)
+            .map(Path::new)
+    }
+
+    pub(super) fn scratch_identity(&self) -> anyhow::Result<Vec<ScratchIdentity>> {
+        self.scratch_paths()
+            .map(|path| {
+                let dir = fs::File::options()
+                    .read(true)
+                    .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                    .open(path)?;
+                Ok(ScratchIdentity::from_dir(&dir)?)
+            })
+            .collect()
+    }
+
+    /// Never recycle an unverified upper/work tree. Use a fresh sibling on
+    /// the configured filesystem, leaving the old data for operator cleanup.
+    pub(super) fn fresh_scratch(self) -> anyhow::Result<Self> {
+        // Check the per-volume root first, without walking into a stale
+        // directory or following a replacement symlink under the base.
+        for path in self.scratch_root.iter().chain([&self.upper, &self.work]) {
+            match fs::symlink_metadata(path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+                Ok(_) => {
+                    let base = Path::new(self.scratch_root.as_ref().unwrap_or(&self.upper))
+                        .parent()
+                        .context("overlay scratch parent missing")?;
+                    let root = base.join(format!(".ublk-overlay-{:032x}", rand::random::<u128>()));
+                    return Ok(Self {
+                        lower: self.lower.clone(),
+                        upper: root.join("upper").to_string_lossy().into_owned(),
+                        work: root.join("work").to_string_lossy().into_owned(),
+                        scratch_root: Some(root.to_string_lossy().into_owned()),
+                    });
+                }
+            }
+        }
+        Ok(self)
+    }
+
+    /// Never unmount after a reboot. A path alone (including legacy records)
+    /// is not proof of ownership. Leave the journal for operator cleanup if
+    /// directories were reused or the filesystem cannot prove their identity.
+    pub(super) fn cleanup_after_reboot(
+        &self,
+        saved: Option<&[ScratchIdentity]>,
+    ) -> anyhow::Result<()> {
+        let mounts = mounts()?;
+        let mut owned = Vec::new();
+        for (i, path) in self.scratch_paths().enumerate() {
+            let dir = match fs::File::options()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .open(path)
+            {
+                Ok(dir) => dir,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            let identity = ScratchIdentity::from_dir(&dir)?;
+            anyhow::ensure!(
+                saved
+                    .and_then(|ids| ids.get(i))
+                    .is_some_and(|old| old.matches_after_reboot(&identity))
+                    && fs::canonicalize(path)? == path,
+                "cannot verify previous-boot overlay scratch {}",
+                path.display()
+            );
+            let name = path.to_string_lossy();
+            anyhow::ensure!(
+                !name.contains([',', '\\'])
+                    && !name.contains(char::is_whitespace)
+                    && !mounts
+                        .iter()
+                        .any(|m| Path::new(&m.mountpoint).starts_with(path)
+                            || (m.fstype == "overlay" && m.super_opts.contains(name.as_ref()))),
+                "previous-boot overlay scratch may be mounted: {}",
+                path.display()
+            );
+            owned.push((path, dir, identity));
+        }
+        for (path, dir, identity) in owned {
+            // Traverse only pinned upper/work directories, never a possibly
+            // replaced pathname or an operator's entire scratch root.
+            if Some(path) != self.scratch_root.as_deref().map(Path::new) {
+                for entry in fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))? {
+                    let entry = entry?;
+                    if entry.file_type()?.is_dir() {
+                        fs::remove_dir_all(entry.path())?;
+                    } else {
+                        fs::remove_file(entry.path())?;
+                    }
+                }
+            }
+            // The pinned descriptor is still open in this boot, so dev/ino
+            // suffice to verify that the directory has not been replaced.
+            let current = fs::symlink_metadata(path)?;
+            anyhow::ensure!(
+                current.dev() == identity.dev && current.ino() == identity.ino,
+                "overlay scratch changed during cleanup"
+            );
+            fs::remove_dir(path)?;
+        }
+        Ok(())
+    }
 }
 
 /// Sanitize a string to a filesystem-safe component (alphanumerics plus `-` and
@@ -646,7 +867,7 @@ pub fn umount_overlay(target: &str, dirs: &OverlayDirs) -> anyhow::Result<()> {
 
 /// Unmount `target` (idempotent: a "not mounted" result is treated as success).
 pub fn umount(target: &str) -> anyhow::Result<()> {
-    if !Path::new(target).exists() {
+    if !Path::new(target).try_exists()? {
         return Ok(());
     }
     let output = Command::new("umount")
@@ -662,16 +883,6 @@ pub fn umount(target: &str) -> anyhow::Result<()> {
         return Ok(());
     }
     bail!("umount {target} failed: {}", stderr.trim());
-}
-
-/// Send `sig` to process `pid`, logging (but not failing) if delivery fails.
-pub fn signal_pid(pid: u32, sig: i32) {
-    // SAFETY: `kill` is safe to call with any pid / signal number.
-    let rc = unsafe { libc::kill(pid as libc::pid_t, sig) };
-    if rc != 0 {
-        let err = std::io::Error::last_os_error();
-        warn!("kill(pid={pid}, sig={sig}) failed: {err}");
-    }
 }
 
 /// Run a command to completion, returning an error (with captured stderr) on
@@ -692,21 +903,11 @@ fn run(cmd: &str, args: &[&str]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Persisted, node-local record of a published volume, written next to the CSI
-/// target on `NodePublishVolume` and reloaded on node-plugin startup.
-///
-/// The node service keeps its live volume table (`volume_id → device/child`)
-/// only in memory, so a plugin restart loses it while the detached device child
-/// keeps running (so active mounts survive the restart). Without a way to
-/// re-associate the surviving device with its `volume_id`, a later
-/// `NodeUnpublishVolume` cannot tear the device / overlay lower down and it
-/// leaks (the kubelet volume reconciler then keeps probing the orphaned device,
-/// logging `Buffer I/O error … async page read`). This record lets startup
-/// recovery rebuild that association from the still-present mount.
+/// Legacy metadata sidecar for mounts published before the node journal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VolumeMeta {
     pub volume_id: String,
-    /// Backing device node (`/dev/nbdN` or `/dev/ublkbN`).
+    /// Device mounted by CSI (the mapper path for an encrypted volume).
     pub device: String,
     /// PID of the `ublk-azblob run` child serving the device.
     pub pid: u32,
@@ -733,6 +934,7 @@ pub fn meta_path(target: &str) -> std::path::PathBuf {
 impl VolumeMeta {
     /// Serialize to a simple tab-separated `key\tvalue` line format (no external
     /// serialization dependency; paths never contain tabs or newlines).
+    #[cfg(test)]
     pub fn serialize(&self) -> String {
         let mut s = String::new();
         s.push_str(&format!("volume_id\t{}\n", self.volume_id));
@@ -788,6 +990,7 @@ impl VolumeMeta {
 
 /// Write the metadata sidecar for `target` atomically (temp file + rename) so a
 /// crash mid-write never leaves a torn record.
+#[cfg(test)]
 pub fn write_volume_meta(target: &str, meta: &VolumeMeta) -> anyhow::Result<()> {
     let path = meta_path(target);
     let tmp = path.with_extension("tmp");
@@ -861,7 +1064,10 @@ pub fn our_target_mounts(entries: &[MountEntry]) -> Vec<String> {
         }
         let is_overlay_ours =
             e.fstype == "overlay" && e.super_opts.contains("/.ublk-overlay-lower");
-        let is_device_ours = e.source.starts_with("/dev/nbd") || e.source.starts_with("/dev/ublkb");
+        let is_device_ours = e.source.starts_with("/dev/nbd")
+            || e.source.starts_with("/dev/ublkb")
+            || e.source.starts_with(super::encryption::MAPPER_PREFIX)
+            || (e.source.starts_with("/dev/dm-") && meta_path(&e.mountpoint).is_file());
         if is_overlay_ours || is_device_ours {
             targets.push(e.mountpoint.clone());
         }
@@ -869,33 +1075,134 @@ pub fn our_target_mounts(entries: &[MountEntry]) -> Vec<String> {
     targets
 }
 
-/// Read `/proc/self/mountinfo` and return this driver's live target mountpoints.
-pub fn scan_our_targets() -> Vec<String> {
-    match std::fs::read_to_string("/proc/self/mountinfo") {
-        Ok(content) => our_target_mounts(&parse_mountinfo(&content)),
-        Err(e) => {
-            warn!(error = %e, "could not read /proc/self/mountinfo for recovery");
-            Vec::new()
-        }
-    }
+/// A read error is not evidence that a volume is unmounted.
+pub fn mounts() -> anyhow::Result<Vec<MountEntry>> {
+    Ok(parse_mountinfo(&std::fs::read_to_string(
+        "/proc/self/mountinfo",
+    )?))
 }
 
-/// Whether process `pid` is currently alive (`kill(pid, 0)` succeeds).
-pub fn pid_alive(pid: u32) -> bool {
-    // SAFETY: `kill` with signal 0 only probes for the process; no signal sent.
-    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+/// Linux /proc/PID/stat field 22. The command in parentheses can contain ')'.
+pub fn start_time(pid: u32) -> std::io::Result<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))?;
+    stat.rsplit_once(')')
+        .and_then(|(_, rest)| rest.split_whitespace().nth(19))
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| std::io::Error::other("missing process start time"))
 }
 
-/// Poll until `pid` exits or `timeout` elapses. Returns `true` if it exited.
-pub fn wait_pid_exit(pid: u32, timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if !pid_alive(pid) {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(100));
+fn pidfd_open(pid: u32) -> std::io::Result<OwnedFd> {
+    // SAFETY: pidfd_open returns a fresh descriptor on success.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
     }
-    !pid_alive(pid)
+    // SAFETY: this is the sole owner of the valid descriptor returned above.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
+}
+
+fn pidfd_signal(fd: &OwnedFd, signal: i32) -> std::io::Result<()> {
+    // SAFETY: fd is pinned above and no siginfo is supplied.
+    if unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            fd.as_raw_fd(),
+            signal,
+            std::ptr::null::<libc::siginfo_t>(),
+            0,
+        )
+    } < 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Probe both syscalls before recovery or serving the first publish. Signal
+/// zero checks permissions without delivering a signal.
+pub fn check_pidfd_support() -> anyhow::Result<()> {
+    let fd = pidfd_open(std::process::id())
+        .context("CSI node requires pidfd_open (Linux 5.3+ or backport)")?;
+    pidfd_signal(&fd, 0).context("CSI node requires pidfd_send_signal")
+}
+
+/// Pin the process before checking its identity. An unverified legacy PID
+/// may only be observed for exit, never signalled.
+fn process_fd(pid: u32, started: Option<u64>) -> anyhow::Result<Option<OwnedFd>> {
+    let fd = match pidfd_open(pid) {
+        Ok(fd) => fd,
+        Err(e) if e.raw_os_error() == Some(libc::ESRCH) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    if let Some(started) = started {
+        match start_time(pid) {
+            Ok(current) if current != started => return Ok(None),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && exited(&fd, Duration::ZERO)? => {
+                return Ok(None)
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(Some(fd))
+}
+
+pub fn process_alive(pid: u32, started: Option<u64>) -> anyhow::Result<bool> {
+    let Some(fd) = process_fd(pid, started)? else {
+        return Ok(false);
+    };
+    Ok(!exited(&fd, Duration::ZERO)?)
+}
+
+/// The caller has already checked that this is the same boot.
+pub fn stop_recovered(pid: u32, started: u64, timeout: Duration) -> anyhow::Result<()> {
+    if let Some(fd) = process_fd(pid, Some(started))? {
+        signal_and_wait(fd, pid, timeout)?;
+    }
+    Ok(())
+}
+
+/// A live child cannot have its PID reused until we reap it. Reap only
+/// after the pidfd reports exit, and retain the handle on timeout.
+pub fn stop_child(child: &mut Child, timeout: Duration) -> anyhow::Result<ExitStatus> {
+    drop(child.stdin.take());
+    if let Some(status) = child.try_wait()? {
+        return Ok(status);
+    }
+    signal_and_wait(pidfd_open(child.id())?, child.id(), timeout)?;
+    child.try_wait()?.context("child has not exited")
+}
+
+fn signal_and_wait(fd: OwnedFd, pid: u32, timeout: Duration) -> anyhow::Result<()> {
+    if let Err(err) = pidfd_signal(&fd, libc::SIGINT) {
+        if err.raw_os_error() != Some(libc::ESRCH) {
+            return Err(err.into());
+        }
+    }
+    anyhow::ensure!(
+        exited(&fd, timeout)?,
+        "timed out stopping device child {pid}"
+    );
+    Ok(())
+}
+
+fn exited(fd: &OwnedFd, timeout: Duration) -> anyhow::Result<bool> {
+    let mut poll = libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let timeout_ms = timeout.as_millis().try_into()?;
+    // SAFETY: one valid pollfd, kept alive for the duration of the call.
+    let rc = unsafe { libc::poll(&mut poll, 1, timeout_ms) };
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    anyhow::ensure!(
+        rc == 0 || poll.revents & libc::POLLIN != 0,
+        "unexpected pidfd event"
+    );
+    Ok(rc != 0)
 }
 
 #[cfg(test)]
@@ -953,6 +1260,87 @@ mod tests {
             assert!(!d.starts_with("/var/lib/kubelet/pods/abc/volumes/x/pvc-1/mount/"));
             assert!(d.starts_with(parent));
         }
+    }
+
+    #[test]
+    fn scratch_reboot_verification_requires_uuid_inode_and_birth_not_device_number() {
+        let old = ScratchIdentity {
+            dev: 42,
+            uuid: Some([1; 16]),
+            ino: 12,
+            created: Some(std::time::UNIX_EPOCH),
+        };
+        let mut new = ScratchIdentity { dev: 99, ..old };
+        assert!(old.matches_after_reboot(&new));
+        new.ino += 1;
+        assert!(!old.matches_after_reboot(&new));
+        new.ino = old.ino;
+        new.uuid = Some([2; 16]);
+        assert!(!old.matches_after_reboot(&new));
+        new.uuid = old.uuid;
+        new.created = None;
+        assert!(!old.matches_after_reboot(&new));
+        let legacy: ScratchIdentity = serde_json::from_str(
+            r#"{"dev":42,"ino":12,"created":{"secs_since_epoch":0,"nanos_since_epoch":0}}"#,
+        )
+        .unwrap();
+        assert!(!legacy.matches_after_reboot(&old));
+    }
+
+    #[test]
+    fn fresh_default_overlay_preserves_existing_work() -> anyhow::Result<()> {
+        let base = tempfile::tempdir()?;
+        let target = base.path().join("mount");
+        let dirs = overlay_dirs(target.to_str().unwrap(), None, "vol");
+        assert_eq!(dirs.clone().fresh_scratch()?, dirs);
+        fs::create_dir(&dirs.work)?;
+        let fresh = dirs.clone().fresh_scratch()?;
+        assert_ne!(fresh.work, dirs.work);
+        assert_ne!(fresh.upper, dirs.upper);
+        assert_eq!(fresh.lower, dirs.lower);
+        assert!(Path::new(&dirs.work).is_dir());
+
+        let configured = overlay_dirs(target.to_str().unwrap(), base.path().to_str(), "vol");
+        let stale = configured.scratch_root.as_ref().unwrap();
+        fs::write(stale, b"other owner")?;
+        let fresh = configured.clone().fresh_scratch()?;
+        assert_ne!(fresh.scratch_root, configured.scratch_root);
+        assert_eq!(fs::read(stale)?, b"other owner");
+        Ok(())
+    }
+
+    #[test]
+    fn reboot_cleanup_verifies_scratch_and_never_recurses_into_root() -> anyhow::Result<()> {
+        let base = tempfile::tempdir()?;
+        let dirs = overlay_dirs("/pod/mount", base.path().to_str(), "vol");
+        fs::create_dir_all(&dirs.upper)?;
+        fs::create_dir_all(&dirs.work)?;
+        let saved = dirs.scratch_identity()?;
+        let other = Path::new(dirs.scratch_root.as_ref().unwrap()).join("other");
+        fs::write(&other, "not scratch")?;
+        let old = base.path().join("old");
+        fs::rename(&dirs.upper, &old)?;
+        fs::create_dir(&dirs.upper)?;
+        let replacement = Path::new(&dirs.upper).join("keep");
+        fs::write(&replacement, "other volume")?;
+        assert!(dirs.cleanup_after_reboot(Some(&saved)).is_err());
+        assert!(replacement.is_file());
+        fs::remove_dir_all(&dirs.upper)?;
+        fs::rename(&old, &dirs.upper)?;
+        fs::write(Path::new(&dirs.upper).join("data"), "stale")?;
+        assert!(dirs.cleanup_after_reboot(Some(&saved)).is_err());
+        assert!(other.is_file());
+        fs::remove_file(other)?;
+        if saved
+            .iter()
+            .all(|id| id.created.is_some() && id.uuid.is_some())
+        {
+            dirs.cleanup_after_reboot(Some(&saved))?;
+            assert!(!Path::new(dirs.scratch_root.as_ref().unwrap()).exists());
+        } else {
+            assert!(dirs.cleanup_after_reboot(Some(&saved)).is_err());
+        }
+        Ok(())
     }
 
     #[test]
@@ -1239,16 +1627,23 @@ mod tests {
     }
 
     #[test]
-    fn pid_alive_and_wait_pid_exit() {
-        // This process is alive; a reaped/never-used high pid is not.
-        assert!(pid_alive(std::process::id()));
-        // Spawn a short-lived child, wait for it, then confirm it's gone.
-        let mut child = Command::new("true").spawn().expect("spawn true");
+    fn child_startup_rejects_parent_eof_and_invalid_token() {
+        assert!(wait_for_journal(std::io::empty()).is_err());
+        assert!(wait_for_journal(&[0][..]).is_err());
+        assert!(wait_for_journal(&[1, 0, 4, b'a'][..]).is_err());
+    }
+
+    #[test]
+    fn recovered_child_signal_requires_matching_start_time() {
+        check_pidfd_support().unwrap();
+        let mut child = Command::new("sleep").arg("60").spawn().unwrap();
         let pid = child.id();
+        let started = start_time(pid).unwrap();
+        let timeout = Duration::from_secs(5);
+        stop_recovered(pid, started + 1, timeout).unwrap();
+        assert!(child.try_wait().unwrap().is_none());
+        stop_recovered(pid, started, timeout).unwrap();
         child.wait().unwrap();
-        assert!(
-            wait_pid_exit(pid, Duration::from_secs(2)),
-            "reaped pid must read as exited"
-        );
+        stop_recovered(pid, started, timeout).unwrap();
     }
 }

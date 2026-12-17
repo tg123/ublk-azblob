@@ -340,6 +340,7 @@ fn run_ublk_target_blocking(
     info!("flushing backend on ublk shutdown");
     if let Err(e) = rt.block_on(backend.flush()) {
         error!(err = %e, "final flush on shutdown failed");
+        return Err(e.context("final flush on ublk shutdown"));
     }
 
     info!("ublk target stopped");

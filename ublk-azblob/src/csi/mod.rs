@@ -28,9 +28,11 @@
 //! configuration supplied to every replica via environment variables / flags.
 
 pub mod controller;
+mod encryption;
 pub mod identity;
 pub mod mount;
 pub mod node;
+mod recovery;
 
 /// Generated CSI v1 protobuf / gRPC bindings (`csi.v1` package).
 #[allow(
@@ -140,6 +142,7 @@ impl std::str::FromStr for Role {
 /// carried in the CSI volume id / volume context; this struct holds the
 /// account-wide settings that are the same for the whole driver deployment.
 #[derive(Debug, Clone)]
+#[cfg_attr(test, derive(Default))]
 pub struct DriverConfig {
     /// Azure Storage account name.
     pub account: String,
@@ -186,6 +189,7 @@ pub async fn run_csi(
 ) -> anyhow::Result<()> {
     let identity = identity::IdentityService::new(role);
     let mut builder = Server::builder().add_service(IdentityServer::new(identity));
+    let mut volumes = None;
 
     if matches!(role, Role::Controller | Role::All) {
         info!("enabling CSI controller service");
@@ -194,23 +198,42 @@ pub async fn run_csi(
     }
     if matches!(role, Role::Node | Role::All) {
         info!(node_id = %node_id, "enabling CSI node service");
-        let node = node::NodeService::new(node_id, config);
-        // Re-adopt any volumes whose device survived a previous plugin instance,
-        // so their NodeUnpublishVolume still tears the device/overlay down.
-        node.recover();
+        mount::check_pidfd_support()?;
+        // The chart mounts the driver-specific hostPath at the socket directory.
+        let state = endpoint
+            .strip_prefix("unix://")
+            .and_then(|socket| Path::new(socket).parent())
+            .unwrap_or_else(|| Path::new("/var/lib/ublk-azblob"))
+            .join(".ublk-recovery");
+        let node = node::NodeService::new(node_id, config, &state)?;
+        volumes = Some(node.volumes.clone());
         builder = builder.add_service(NodeServer::new(node));
     }
 
     info!(endpoint, ?role, "CSI driver listening");
-    serve(builder, endpoint).await
+    serve(builder, endpoint).await?;
+    if let Some(volumes) = volumes {
+        volumes.shutdown().await;
+    }
+    Ok(())
+}
+
+fn shutdown_signal() -> std::io::Result<impl std::future::Future<Output = ()>> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    Ok(async move {
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = interrupt.recv() => {}
+        }
+        info!("shutdown signal received, stopping CSI server");
+    })
 }
 
 /// Bind the configured transport and serve until shutdown.
 async fn serve(router: tonic::transport::server::Router, endpoint: &str) -> anyhow::Result<()> {
-    let shutdown = async {
-        let _ = tokio::signal::ctrl_c().await;
-        info!("shutdown signal received, stopping CSI server");
-    };
+    let shutdown = shutdown_signal().context("register CSI shutdown signals")?;
 
     if let Some(path) = endpoint.strip_prefix("unix://") {
         // A stale socket from a previous run would make bind() fail.
@@ -266,13 +289,63 @@ pub fn make_volume_id_ro(account: &str, container: &str, blob: &str) -> String {
     format!("{RO_VOLUME_ID_PREFIX}{account}/{container}/{blob}")
 }
 
+const SNAPSHOT_PREFIX: &str = "ro:v2:";
+
+/// CSI volume IDs are limited to 128 bytes. The PV carries the full backing
+/// identity in its volume context; DeleteVolume only needs the read-only tag.
+fn encrypted_snapshot_id(base: &str, pv_name: &str, snapshot: &str) -> String {
+    let instance = encryption::instance(&format!("{base}\0{pv_name}"), snapshot);
+    format!("{SNAPSHOT_PREFIX}{instance}")
+}
+
+fn snapshot_handle(id: &str) -> bool {
+    id.strip_prefix(SNAPSHOT_PREFIX)
+        .and_then(|s| s.strip_prefix("ublk-azblob-"))
+        .is_some_and(|s| {
+            s.len() == 43
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        })
+}
+
+fn publish_backing_id(id: &str, ctx: &HashMap<String, String>) -> anyhow::Result<String> {
+    if snapshot_handle(id) {
+        let get = |key: &str| {
+            ctx.get(key)
+                .filter(|v| !v.is_empty())
+                .with_context(|| format!("snapshot missing {key}"))
+        };
+        let base = make_volume_id(get("account")?, get("container")?, get("blob")?);
+        anyhow::ensure!(
+            id == encrypted_snapshot_id(&base, get("snapshotPv")?, get("snapshot")?),
+            "snapshot context does not match the volume handle"
+        );
+        Ok(base)
+    } else {
+        Ok(backing_id(id)?.1.to_owned())
+    }
+}
+
+fn backing_id(volume_id: &str) -> anyhow::Result<(bool, &str)> {
+    let Some(rest) = volume_id.strip_prefix(RO_VOLUME_ID_PREFIX) else {
+        return Ok((false, volume_id));
+    };
+    // A legacy blob name may contain colons. Only the account field can
+    // carry the new instance prefix, since Azure account names cannot.
+    if let Some((instance, account)) = rest.split('/').next().unwrap_or("").split_once(':') {
+        anyhow::ensure!(
+            instance.starts_with("ublk-azblob-") && !account.is_empty() && !account.contains(':'),
+            "invalid encrypted snapshot identity"
+        );
+        return Ok((true, &rest[instance.len() + 1..]));
+    }
+    Ok((true, rest))
+}
+
 /// Decode a CSI volume id produced by [`make_volume_id`] / [`make_volume_id_ro`]
 /// into `(read_only, account, container, blob)`.
 pub fn parse_volume_id(volume_id: &str) -> anyhow::Result<(bool, String, String, String)> {
-    let (read_only, rest) = match volume_id.strip_prefix(RO_VOLUME_ID_PREFIX) {
-        Some(rest) => (true, rest),
-        None => (false, volume_id),
-    };
+    let (read_only, rest) = backing_id(volume_id)?;
     let mut parts = rest.splitn(3, '/');
     let account = parts.next().unwrap_or("");
     let container = parts.next().unwrap_or("");
@@ -600,6 +673,32 @@ pub use crate::bloburl::{parse_blob_url, TemplateBlobRef};
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn sigterm_stops_csi_listener() -> anyhow::Result<()> {
+        // Deliver the real process signal only in an isolated test process.
+        const CHILD: &str = "UBLK_TEST_CSI_SIGTERM_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", "csi::tests::sigterm_stops_csi_listener"])
+                .env(CHILD, "1")
+                .output()?;
+            assert!(
+                result.status.success()
+                    && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+                "{result:?}"
+            );
+            return Ok(());
+        }
+        let identity = identity::IdentityService::new(Role::Controller);
+        let router = Server::builder().add_service(IdentityServer::new(identity));
+        let mut server = Box::pin(serve(router, "tcp://127.0.0.1:0"));
+        assert!(futures::poll!(&mut server).is_pending());
+        // SAFETY: the first server poll registered SIGTERM in this subprocess.
+        assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+        tokio::time::timeout(std::time::Duration::from_secs(5), server).await??;
+        Ok(())
+    }
+
     #[test]
     fn volume_id_roundtrip() {
         let id = make_volume_id("myaccount", "mycontainer", "pvc-abc/data.vhd");
@@ -620,6 +719,34 @@ mod tests {
         assert_eq!(a, "acct");
         assert_eq!(c, "cont");
         assert_eq!(b, "golden/img.vhd");
+    }
+
+    #[test]
+    fn encrypted_snapshot_handles_distinguish_pvcs_but_share_the_key() {
+        let base = "acct/cont/golden:one/disk";
+        let id = encrypted_snapshot_id(base, "pvc-one", "snapshot-1");
+        assert_eq!(id, encrypted_snapshot_id(base, "pvc-one", "snapshot-1"));
+        assert_ne!(id, encrypted_snapshot_id(base, "pvc-one", "snapshot-2"));
+        assert_ne!(id, encrypted_snapshot_id(base, "pvc-two", "snapshot-1"));
+        let mut ctx: HashMap<_, _> = [
+            ("account", "acct"),
+            ("container", "cont"),
+            ("blob", "golden:one/disk"),
+            ("snapshotPv", "pvc-one"),
+            ("snapshot", "snapshot-1"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        assert_eq!(publish_backing_id(&id, &ctx).unwrap(), base);
+        assert_eq!(
+            publish_backing_id(&format!("ro:{base}"), &ctx).unwrap(),
+            base
+        );
+        ctx.insert("snapshot".into(), "snapshot-2".into());
+        assert!(publish_backing_id(&id, &ctx).is_err());
+        let long = encrypted_snapshot_id(&"b".repeat(1024), "pvc-one", "snapshot-1");
+        assert!(snapshot_handle(&long) && long.len() <= 128);
     }
 
     #[test]

@@ -10,7 +10,8 @@
 # Requirements on the **host**:
 #   - Docker daemon at /var/run/docker.sock
 #   - ublk_drv loaded: `sudo modprobe ublk_drv`
-#   - A shared mount for CSI mount propagation (CI: /var/lib/kubelet; local: /tmp).
+#   - A shared mount for CSI mount propagation. Each node binds its own
+#     subdirectory so CSI sockets and the locked recovery journal are node-local.
 #
 # The Rust mount e2e (`tests/mount_e2e.rs`) includes the read-only mount test and
 # the NBD e2e (`tests/nbd_e2e.rs`) includes the read-only export test.
@@ -58,7 +59,7 @@ services:
       - /lib/modules:/lib/modules:ro
       - k3s-data:/var/lib/rancher/k3s
       - kubeconfig:/output
-      - ${KUBELET_DIR:-/var/lib/kubelet}:/var/lib/kubelet:rshared
+      - ${KUBELET_DIR:-/var/lib/kubelet}/server:/var/lib/kubelet:rshared
     environment:
       K3S_TOKEN: "e2e-test-token"
       K3S_KUBECONFIG_OUTPUT: /output/kubeconfig.yaml
@@ -86,7 +87,7 @@ services:
     volumes:
       - /dev:/dev
       - /lib/modules:/lib/modules:ro
-      - ${KUBELET_DIR:-/var/lib/kubelet}:/var/lib/kubelet:rshared
+      - ${KUBELET_DIR:-/var/lib/kubelet}/agent:/var/lib/kubelet:rshared
     environment:
       K3S_TOKEN: "e2e-test-token"
       K3S_URL: "https://k3s-server:6443"
