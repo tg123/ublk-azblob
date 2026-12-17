@@ -160,7 +160,7 @@ an endpoint supporting bidirectional gRPC and end-to-end TLS (e.g. TCP
 passthrough). Preserve the source IP: each IPv4 address or IPv6 /64 shares
 eight concurrent releases across connections, including clients behind NAT
 or a proxy. The broker admits at most 64 releases at once. Give **only the
-broker's** managed identity `get`, `wrapKey` and `unwrapKey` access to a
+broker's** managed identity `get`, `wrapKey`, `unwrapKey` and `sign` access to a
 dedicated, non-exportable RSA-HSM key. Use a
 versioned public Azure key URL:
 
@@ -168,7 +168,11 @@ versioned public Azure key URL:
 - Managed HSM: `https://NAME.managedhsm.azure.net/keys/KEY/VERSION`
 
 Use the 32-hex-digit key version, not `latest`. The broker checks the key type
-and operations at startup and uses RSA-OAEP-256. **Retain the configured key
+and operations at startup. It wraps with RSA-OAEP-256 and signs the versioned
+ciphertext with PS256. The broker verifies that signature locally against the
+pinned key before unwrapping. Unsigned envelopes from development builds are
+not accepted. This authenticates key issuance, not filesystem contents or
+snapshot freshness. **Retain the configured key
 version and back up the LUKS header**: changing the broker key does not rewrap
 old volumes. Loss of either can make the disk and snapshots unrecoverable.
 
