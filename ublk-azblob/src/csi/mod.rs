@@ -273,11 +273,41 @@ pub fn make_volume_id_ro(account: &str, container: &str, blob: &str) -> String {
     format!("{RO_VOLUME_ID_PREFIX}{account}/{container}/{blob}")
 }
 
-/// Distinguish snapshot PVCs on a single node while keeping the underlying
-/// blob identity recoverable for key release and read-only deletion.
+const SNAPSHOT_PREFIX: &str = "ro:v2:";
+
+/// CSI volume IDs are limited to 128 bytes. The PV carries the full backing
+/// identity in its volume context; DeleteVolume only needs the read-only tag.
 fn encrypted_snapshot_id(base: &str, pv_name: &str, snapshot: &str) -> String {
-    let instance = encryption::instance(pv_name, snapshot);
-    format!("{RO_VOLUME_ID_PREFIX}{instance}:{base}")
+    let instance = encryption::instance(&format!("{base}\0{pv_name}"), snapshot);
+    format!("{SNAPSHOT_PREFIX}{instance}")
+}
+
+fn snapshot_handle(id: &str) -> bool {
+    id.strip_prefix(SNAPSHOT_PREFIX)
+        .and_then(|s| s.strip_prefix("ublk-azblob-"))
+        .is_some_and(|s| {
+            s.len() == 43
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        })
+}
+
+fn publish_backing_id(id: &str, ctx: &HashMap<String, String>) -> anyhow::Result<String> {
+    if snapshot_handle(id) {
+        let get = |key: &str| {
+            ctx.get(key)
+                .filter(|v| !v.is_empty())
+                .with_context(|| format!("snapshot missing {key}"))
+        };
+        let base = make_volume_id(get("account")?, get("container")?, get("blob")?);
+        anyhow::ensure!(
+            id == encrypted_snapshot_id(&base, get("snapshotPv")?, get("snapshot")?),
+            "snapshot context does not match the volume handle"
+        );
+        Ok(base)
+    } else {
+        Ok(backing_id(id)?.1.to_owned())
+    }
 }
 
 fn backing_id(volume_id: &str) -> anyhow::Result<(bool, &str)> {
@@ -656,11 +686,25 @@ mod tests {
         assert_eq!(id, encrypted_snapshot_id(base, "pvc-one", "snapshot-1"));
         assert_ne!(id, encrypted_snapshot_id(base, "pvc-one", "snapshot-2"));
         assert_ne!(id, encrypted_snapshot_id(base, "pvc-two", "snapshot-1"));
-        assert_eq!(backing_id(&id).unwrap(), (true, base));
+        let mut ctx: HashMap<_, _> = [
+            ("account", "acct"),
+            ("container", "cont"),
+            ("blob", "golden:one/disk"),
+            ("snapshotPv", "pvc-one"),
+            ("snapshot", "snapshot-1"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        assert_eq!(publish_backing_id(&id, &ctx).unwrap(), base);
         assert_eq!(
-            parse_volume_id(&id).unwrap(),
-            parse_volume_id(&format!("ro:{base}")).unwrap()
+            publish_backing_id(&format!("ro:{base}"), &ctx).unwrap(),
+            base
         );
+        ctx.insert("snapshot".into(), "snapshot-2".into());
+        assert!(publish_backing_id(&id, &ctx).is_err());
+        let long = encrypted_snapshot_id(&"b".repeat(1024), "pvc-one", "snapshot-1");
+        assert!(snapshot_handle(&long) && long.len() <= 128);
     }
 
     #[test]

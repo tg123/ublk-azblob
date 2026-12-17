@@ -182,8 +182,8 @@ ublk-azblob --msi key-broker --listen 0.0.0.0:8443 \
 Configure exactly one approval source:
 
 - **Static file:** a JSON array, read on every request. Use the Kubernetes
-  node name and the underlying `account/container/blob`, excluding `ro:` and
-  the optional `ublk-azblob-<digest>:` snapshot instance prefix. The
+  node name and the underlying `account/container/blob` from the PV volume
+  attributes, not the opaque `ro:v2:` snapshot handle. The
   volume list uses exact matches, not patterns. Allow `initialize` only for
   first format; it defaults to false. A missing or duplicate match is denied.
 

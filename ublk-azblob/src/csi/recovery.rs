@@ -383,10 +383,14 @@ impl Operation {
 
     fn forget(&mut self) -> Result<()> {
         self.registry.forget(&self.id)?;
+        self.release_record();
+        Ok(())
+    }
+
+    fn release_record(&mut self) {
         *self.record = None;
         let mut slots = self.registry.volumes.lock().unwrap();
         slots.get_mut(&self.id).unwrap().upper = None;
-        Ok(())
     }
 
     pub fn published(&self, encrypted: bool) -> Result<bool> {
@@ -486,7 +490,8 @@ impl Operation {
             Ok(raw)
         })();
         *self.record = Some(p);
-        if result.is_err() {
+        if let Err(cause) = &result {
+            warn!(volume_id = %self.id, pid, error = %format!("{cause:#}"), "device attach failed; starting cleanup");
             // No activation has been attempted yet.
             let p = self.record.as_mut().unwrap();
             p.tearing_down = true;
@@ -497,8 +502,9 @@ impl Operation {
             }
             drop(discovery);
             mount::drain_child_output(p.child.as_mut().unwrap());
-            p.stop(self.registry.stop_timeout)?;
-            self.forget()?;
+            p.stop(self.registry.stop_timeout)
+                .and_then(|()| self.forget())
+                .with_context(|| format!("attach failed: {cause:#}; cleanup pending"))?;
         }
         result
     }
@@ -542,7 +548,18 @@ impl Operation {
             // Only persistent scratch can survive reboot. PID, mount and
             // mapper names may already belong to entirely different users.
             if let Some(dirs) = &p.overlay {
-                dirs.cleanup_after_reboot(p.scratch.as_deref())?;
+                if let Err(error) = dirs.cleanup_after_reboot(p.scratch.as_deref()) {
+                    // Keep evidence for operator cleanup outside the active
+                    // journal namespace. A later publish selects fresh paths.
+                    let path = self.registry.path(id);
+                    let retained = path
+                        .with_extension(format!("{:032x}.scratch-pending", rand::random::<u128>()));
+                    fs::rename(&path, &retained)?;
+                    self.registry.dir.sync_all()?;
+                    warn!(volume_id = %id, journal = %retained.display(), %error, "retained previous-boot scratch for operator cleanup");
+                    self.release_record();
+                    return Ok(());
+                }
             }
             return self.forget();
         }
@@ -657,7 +674,9 @@ mod tests {
                 }))
             })
             .unwrap_err();
-        assert!(error.to_string().contains("timed out stopping"));
+        let detail = format!("{error:#}");
+        assert!(detail.contains("discovery failed"));
+        assert!(detail.contains("timed out stopping"));
         assert!(registry.path("vol").is_file());
         drop(volume);
         assert_discovery_blocked(&registry).await?;
@@ -804,13 +823,43 @@ mod tests {
         drop(registry);
 
         let recovered = Registry::recover(root.path())?;
-        let mut retry = recovered.lock("vol", &target).await;
-        assert!(retry.unpublish().is_err());
-        assert!(recovered.path("vol").is_file());
-        assert_eq!(fs::read(&data)?, b"new owner");
-        fs::remove_dir_all(dirs.scratch_root.unwrap())?;
-        retry.unpublish()?;
+        let retry = recovered.lock("vol", &target).await;
+        assert!(retry.record.is_none());
         assert!(!recovered.path("vol").exists());
+        let retained = fs::read_dir(root.path())?
+            .filter_map(|e| e.ok().map(|entry| entry.path()))
+            .find(|path| path.extension().is_some_and(|ext| ext == "scratch-pending"))
+            .context("missing retained scratch record")?;
+        let old: Published = serde_json::from_reader(File::open(&retained)?)?;
+        assert_eq!(old.overlay.as_ref(), Some(&dirs));
+        drop(retry);
+        drop(recovered);
+
+        let restarted = Registry::recover(root.path())?;
+        let mut retry = restarted.lock("vol", &target).await;
+        retry.prepare(false)?;
+        let fresh = dirs.clone().fresh_scratch()?;
+        assert_ne!(fresh.scratch_root, dirs.scratch_root);
+        assert_eq!(
+            Path::new(fresh.scratch_root.as_ref().unwrap()).parent(),
+            Some(root.path())
+        );
+        retry.attach(Some(fresh.clone()), false, || {
+            let child = Command::new("sleep")
+                .arg("60")
+                .stdin(Stdio::piped())
+                .spawn()?;
+            Ok((child, |_: &mut Child| Ok("/dev/nbd9".into())))
+        })?;
+        let new: Published = serde_json::from_reader(File::open(restarted.path("vol"))?)?;
+        assert_eq!(new.overlay, Some(fresh));
+        retry
+            .record
+            .as_mut()
+            .unwrap()
+            .stop(Duration::from_secs(5))?;
+        assert!(retained.is_file());
+        assert_eq!(fs::read(&data)?, b"new owner");
         assert!(Path::new(&dirs.lower).is_dir());
         assert!(child.try_wait()?.is_none());
         child.kill()?;

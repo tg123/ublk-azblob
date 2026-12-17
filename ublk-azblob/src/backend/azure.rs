@@ -14,10 +14,9 @@ use azure_core::http::{Context, Method, Pipeline, Request, Url};
 use azure_storage_blob::{
     models::{
         BlobClientAcquireLeaseResultHeaders, BlobClientDownloadOptions,
-        BlobClientGetPropertiesResultHeaders, HttpRange, PageBlobClientClearPagesOptions,
-        PageBlobClientClearPagesResultHeaders, PageBlobClientCreateOptions,
+        BlobClientGetPropertiesOptions, BlobClientGetPropertiesResultHeaders, HttpRange,
+        LeaseState, PageBlobClientClearPagesOptions, PageBlobClientCreateOptions,
         PageBlobClientUploadPagesFromUrlOptions, PageBlobClientUploadPagesOptions,
-        PageBlobClientUploadPagesResultHeaders,
     },
     BlobClient, BlobContainerClient,
 };
@@ -216,15 +215,6 @@ pub struct AzurePageBlobBackend {
     /// writes/clears/copies (uploads) funnel through, enforcing the per-direction
     /// bandwidth ceiling, concurrency cap and priority scheduling.
     gateway: Arc<AzureIoGateway>,
-    /// ETag returned by the most recent mutating request (Put Page / Clear
-    /// Pages).
-    ///
-    /// Every page-blob write response already carries the blob's new ETag, so we
-    /// cache it here to let [`BlobBackend::etag`] return the post-write validity
-    /// token without a separate `get_properties` round-trip. `None` until the
-    /// first write of this process's lifetime, in which case `etag` falls back
-    /// to `get_properties`.
-    last_etag: RwLock<Option<String>>,
     /// Optional auth-wired pipeline for `Get Page Ranges` (`?comp=pagelist`),
     /// which the typed SDK 1.0 client no longer exposes.  `None` disables the
     /// [`BlobBackend::data_ranges`] sparseness query (callers then assume every
@@ -255,7 +245,6 @@ impl AzurePageBlobBackend {
             snapshot: None,
             lease_id: RwLock::new(None),
             gateway: AzureIoGateway::global(),
-            last_etag: RwLock::new(None),
             page_list_pipeline: None,
         }
     }
@@ -304,14 +293,6 @@ impl AzurePageBlobBackend {
     /// Snapshot the current lease id, if any.
     fn lease_id(&self) -> Option<String> {
         self.lease_id.read().unwrap().clone()
-    }
-
-    /// Record the ETag carried by a mutating response so a later [`etag`] call
-    /// can avoid a separate `get_properties` round-trip.
-    ///
-    /// [`etag`]: BlobBackend::etag
-    fn record_etag(&self, etag: Option<String>) {
-        *self.last_etag.write().unwrap() = etag;
     }
 
     /// Server-side copy `total_size` bytes from `source_url` into this page blob
@@ -466,10 +447,6 @@ impl AzurePageBlobBackend {
                 cleared_bytes, total_size, "server-side copy cleared source zero ranges"
             );
         }
-        // The server-side copy mutated the blob via many concurrent requests, so
-        // any previously cached write ETag is now stale; drop it so a later
-        // `etag` call re-reads the authoritative value.
-        self.record_etag(None);
         Ok(())
     }
 
@@ -795,7 +772,7 @@ impl BlobBackend for AzurePageBlobBackend {
         let lease_id = self.lease_id();
         let gateway = self.gateway.clone();
         trace!(offset, len, "uploading pages");
-        let etag = with_retry(retry_config(), "upload_pages", &blob_name, || {
+        with_retry(retry_config(), "upload_pages", &blob_name, || {
             let page_client = page_client.clone();
             let gateway = gateway.clone();
             let content = azure_core::http::RequestContent::from(data.to_vec());
@@ -807,22 +784,16 @@ impl BlobBackend for AzurePageBlobBackend {
                 gateway
                     .upload(class, len, async move {
                         let range = HttpRange::new(offset, len);
-                        let resp = page_client
+                        page_client
                             .upload_pages(content, len, range, Some(opts))
                             .await?;
-                        Ok::<_, azure_core::Error>(
-                            resp.etag().ok().flatten().map(|e| e.to_string()),
-                        )
+                        Ok::<_, azure_core::Error>(())
                     })
                     .await
             }
         })
         .await
         .with_context(|| format!("upload_pages blob '{blob_name}' offset={offset} len={len}"))?;
-        // The Put Page response already carries the blob's new ETag; cache it so
-        // a follow-up flush can read the validity token without an extra
-        // get_properties round-trip.
-        self.record_etag(etag);
         Ok(())
     }
 
@@ -844,7 +815,7 @@ impl BlobBackend for AzurePageBlobBackend {
         let lease_id = self.lease_id();
         let gateway = self.gateway.clone();
         trace!(offset, len, "clearing pages");
-        let etag = with_retry(retry_config(), "clear_pages", &blob_name, || {
+        with_retry(retry_config(), "clear_pages", &blob_name, || {
             let page_client = page_client.clone();
             let gateway = gateway.clone();
             let opts = PageBlobClientClearPagesOptions {
@@ -855,19 +826,14 @@ impl BlobBackend for AzurePageBlobBackend {
                 gateway
                     .upload(class, 0, async move {
                         let range = HttpRange::new(offset, len);
-                        let resp = page_client.clear_pages(range, Some(opts)).await?;
-                        Ok::<_, azure_core::Error>(
-                            resp.etag().ok().flatten().map(|e| e.to_string()),
-                        )
+                        page_client.clear_pages(range, Some(opts)).await?;
+                        Ok::<_, azure_core::Error>(())
                     })
                     .await
             }
         })
         .await
         .with_context(|| format!("clear_pages blob '{blob_name}' offset={offset} len={len}"))?;
-        // Clear Pages also mutates the blob and returns the new ETag; keep the
-        // cached validity token current.
-        self.record_etag(etag);
         Ok(())
     }
 
@@ -912,15 +878,14 @@ impl BlobBackend for AzurePageBlobBackend {
 
     #[instrument(skip(self), fields(blob = %self.blob_name))]
     async fn etag(&self) -> anyhow::Result<Option<String>> {
-        // A prior write/clear in this process already learned the blob's current
-        // ETag from its response, so reuse it instead of issuing a separate
-        // get_properties round-trip on the (latency-bound) flush completion path.
-        if let Some(etag) = self.last_etag.read().unwrap().clone() {
-            return Ok(Some(etag));
-        }
+        // Upload responses can arrive out of commit order. Only checkpoint
+        // the authoritative version, and never a successor's writes.
         let blob_client = self.blob_client()?;
         let props = blob_client
-            .get_properties(None)
+            .get_properties(Some(BlobClientGetPropertiesOptions {
+                lease_id: self.lease_id(),
+                ..Default::default()
+            }))
             .await
             .with_context(|| format!("get_properties for blob '{}'", self.blob_name))?;
         Ok(props.etag()?.map(|e| e.to_string()))
@@ -946,6 +911,7 @@ impl BlobBackend for AzurePageBlobBackend {
 pub struct AzureBlobLock {
     container: BlobContainerClient,
     blob_name: String,
+    previous: Option<String>,
 }
 
 #[cfg_attr(not(feature = "coordination"), allow(dead_code))]
@@ -956,7 +922,13 @@ impl AzureBlobLock {
         Self {
             container,
             blob_name: blob_name.into(),
+            previous: None,
         }
+    }
+
+    pub fn with_previous(mut self, previous: Option<String>) -> Self {
+        self.previous = previous;
+        self
     }
 
     /// Map an Azure SDK error to a [`LockError`], classifying lease conflicts
@@ -975,6 +947,48 @@ impl BlobLock for AzureBlobLock {
     #[instrument(skip(self), fields(blob = %self.blob_name, duration_secs))]
     async fn acquire(&self, duration_secs: i32) -> Result<String, LockError> {
         let blob_client = self.container.blob_client(&self.blob_name);
+        // Azure permits renewal of an expired lease only if no other lease
+        // or modification intervened. Never join a live writer's lease.
+        if let Some(previous) = &self.previous {
+            let state = blob_client
+                .get_properties(None)
+                .await
+                .and_then(|p| p.lease_state())
+                .map_err(|e| LockError::Other(e.into()))?;
+            if state == Some(LeaseState::Leased) {
+                let check = BlobClientGetPropertiesOptions {
+                    lease_id: Some(previous.clone()),
+                    ..Default::default()
+                };
+                match blob_client.get_properties(Some(check)).await {
+                    // Do not let the coordinator break our recoverable lease
+                    // when the same node restarts before its expiry.
+                    Ok(_) => {
+                        return Err(LockError::Other(anyhow::anyhow!(
+                            "previous cache writer lease is still active; retry after expiry"
+                        )))
+                    }
+                    Err(e)
+                        if e.http_status()
+                            == Some(azure_core::http::StatusCode::PreconditionFailed) => {}
+                    Err(e) => return Err(LockError::Other(e.into())),
+                }
+            }
+            if state == Some(LeaseState::Expired) {
+                match blob_client.renew_lease(previous.clone(), None).await {
+                    Ok(_) => return Ok(previous.clone()),
+                    Err(e)
+                        if matches!(
+                            e.http_status(),
+                            Some(
+                                azure_core::http::StatusCode::Conflict
+                                    | azure_core::http::StatusCode::PreconditionFailed
+                            )
+                        ) => {}
+                    Err(e) => return Err(LockError::Other(e.into())),
+                }
+            }
+        }
         trace!(duration_secs, "acquiring blob lease");
         let result = blob_client
             .acquire_lease(duration_secs, None)
@@ -1037,10 +1051,7 @@ mod tests {
     use super::parse_page_ranges;
 
     #[cfg(feature = "csi")]
-    #[tokio::test]
-    #[ignore = "requires loopback Azurite with UBLK_TEST_AZURITE_PORT and UBLK_TEST_AZURITE_KEY"]
-    async fn encrypted_provisioning_requires_unallocated_blob() -> anyhow::Result<()> {
-        use super::{AzurePageBlobBackend, BlobBackend};
+    fn azurite_blob() -> anyhow::Result<super::AzurePageBlobBackend> {
         use crate::auth::{self, AuthConfig};
         let _ = rustls::crypto::ring::default_provider().install_default();
         let port: u16 = std::env::var("UBLK_TEST_AZURITE_PORT")?.parse()?;
@@ -1053,8 +1064,55 @@ mod tests {
             "encrypted",
             &auth,
         )?;
-        let blob = AzurePageBlobBackend::new(client, format!("disk-{}", rand::random::<u64>()))
-            .with_page_list(auth::build_pipeline(&auth)?);
+        Ok(
+            super::AzurePageBlobBackend::new(client, format!("disk-{}", rand::random::<u64>()))
+                .with_page_list(auth::build_pipeline(&auth)?),
+        )
+    }
+
+    #[cfg(feature = "csi")]
+    #[tokio::test]
+    #[ignore = "requires loopback Azurite with UBLK_TEST_AZURITE_PORT and UBLK_TEST_AZURITE_KEY"]
+    async fn expired_cache_lease_only_resumes_without_an_intervening_writer() -> anyhow::Result<()>
+    {
+        use super::{AzureBlobLock, BlobBackend, BlobLock};
+        let blob = azurite_blob()?;
+        blob.provision(4096, true).await?;
+        let lock = AzureBlobLock::new(azurite_blob()?.container, blob.blob_name.clone());
+        let first = lock.acquire(15).await?;
+        blob.set_lease_id(Some(first.clone()));
+        let original = blob.etag().await?;
+        blob.write(0, bytes::Bytes::from(vec![42; 512])).await?;
+        let resume = AzureBlobLock::new(azurite_blob()?.container, blob.blob_name.clone())
+            .with_previous(Some(first.clone()));
+        assert!(
+            resume.acquire(15).await.is_err(),
+            "cannot join a live lease"
+        );
+        tokio::time::sleep(std::time::Duration::from_secs(16)).await;
+        let renewed = resume.acquire(15).await?;
+        assert!(renewed == first, "expected previous lease renewal");
+        assert_ne!(blob.etag().await?, original);
+        lock.release(&renewed).await?;
+        let other = lock.acquire(15).await?;
+        assert!(
+            blob.etag().await.is_err(),
+            "lost writer must not checkpoint a successor's ETag"
+        );
+        lock.release(&other).await?;
+        let next = resume.acquire(15).await?;
+        assert!(next != first);
+        lock.release(&next).await?;
+        blob.delete().await?;
+        Ok(())
+    }
+
+    #[cfg(feature = "csi")]
+    #[tokio::test]
+    #[ignore = "requires loopback Azurite with UBLK_TEST_AZURITE_PORT and UBLK_TEST_AZURITE_KEY"]
+    async fn encrypted_provisioning_requires_unallocated_blob() -> anyhow::Result<()> {
+        use super::BlobBackend;
+        let blob = azurite_blob()?;
         let size = 64 << 20;
         blob.provision(size, true).await?;
         let generation = blob.cache_generation().await?.unwrap();

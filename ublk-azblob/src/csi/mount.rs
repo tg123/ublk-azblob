@@ -549,20 +549,40 @@ pub struct OverlayDirs {
     pub scratch_root: Option<String>,
 }
 
-#[derive(PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct ScratchIdentity {
     dev: u64,
+    uuid: Option<[u8; 16]>,
     ino: u64,
     created: Option<std::time::SystemTime>,
 }
 
 impl ScratchIdentity {
-    fn from_meta(meta: fs::Metadata) -> Self {
-        Self {
+    fn from_dir(dir: &fs::File) -> std::io::Result<Self> {
+        let meta = dir.metadata()?;
+        // Linux FS_IOC_GETFSUUID returns struct fsuuid2 (length + 16 bytes).
+        // On older kernels or unsupported filesystems, fail closed on reboot.
+        let mut id = [0u8; 17];
+        let request = libc::_IOR::<[u8; 17]>(0x15, 0);
+        // SAFETY: dir is open and id is a writable fsuuid2-sized buffer.
+        let rc = unsafe { libc::ioctl(dir.as_raw_fd(), request, id.as_mut_ptr()) };
+        let uuid =
+            (rc == 0 && id[0] == 16 && id[1..] != [0; 16]).then(|| id[1..].try_into().unwrap());
+        Ok(Self {
             dev: meta.dev(),
+            uuid,
             ino: meta.ino(),
             created: meta.created().ok(),
-        }
+        })
+    }
+
+    fn matches_after_reboot(&self, current: &Self) -> bool {
+        // st_dev can change across boots, particularly on dm and btrfs.
+        self.uuid.is_some()
+            && self.uuid == current.uuid
+            && self.ino == current.ino
+            && self.created.is_some()
+            && self.created == current.created
     }
 }
 
@@ -576,8 +596,40 @@ impl OverlayDirs {
 
     pub(super) fn scratch_identity(&self) -> anyhow::Result<Vec<ScratchIdentity>> {
         self.scratch_paths()
-            .map(|path| Ok(ScratchIdentity::from_meta(fs::symlink_metadata(path)?)))
+            .map(|path| {
+                let dir = fs::File::options()
+                    .read(true)
+                    .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                    .open(path)?;
+                Ok(ScratchIdentity::from_dir(&dir)?)
+            })
             .collect()
+    }
+
+    /// Never recycle an unverified upper/work tree. Use a fresh sibling on
+    /// the configured filesystem, leaving the old data for operator cleanup.
+    pub(super) fn fresh_scratch(self) -> anyhow::Result<Self> {
+        // Check the per-volume root first, without walking into a stale
+        // directory or following a replacement symlink under the base.
+        for path in self.scratch_root.iter().chain([&self.upper, &self.work]) {
+            match fs::symlink_metadata(path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+                Ok(_) => {
+                    let base = Path::new(self.scratch_root.as_ref().unwrap_or(&self.upper))
+                        .parent()
+                        .context("overlay scratch parent missing")?;
+                    let root = base.join(format!(".ublk-overlay-{:032x}", rand::random::<u128>()));
+                    return Ok(Self {
+                        lower: self.lower.clone(),
+                        upper: root.join("upper").to_string_lossy().into_owned(),
+                        work: root.join("work").to_string_lossy().into_owned(),
+                        scratch_root: Some(root.to_string_lossy().into_owned()),
+                    });
+                }
+            }
+        }
+        Ok(self)
     }
 
     /// Never unmount after a reboot. A path alone (including legacy records)
@@ -599,10 +651,11 @@ impl OverlayDirs {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e.into()),
             };
-            let identity = ScratchIdentity::from_meta(dir.metadata()?);
+            let identity = ScratchIdentity::from_dir(&dir)?;
             anyhow::ensure!(
-                identity.created.is_some()
-                    && saved.and_then(|ids| ids.get(i)) == Some(&identity)
+                saved
+                    .and_then(|ids| ids.get(i))
+                    .is_some_and(|old| old.matches_after_reboot(&identity))
                     && fs::canonicalize(path)? == path,
                 "cannot verify previous-boot overlay scratch {}",
                 path.display()
@@ -633,8 +686,11 @@ impl OverlayDirs {
                     }
                 }
             }
+            // The pinned descriptor is still open in this boot, so dev/ino
+            // suffice to verify that the directory has not been replaced.
+            let current = fs::symlink_metadata(path)?;
             anyhow::ensure!(
-                ScratchIdentity::from_meta(fs::symlink_metadata(path)?) == identity,
+                current.dev() == identity.dev && current.ino() == identity.ino,
                 "overlay scratch changed during cleanup"
             );
             fs::remove_dir(path)?;
@@ -1160,6 +1216,53 @@ mod tests {
     }
 
     #[test]
+    fn scratch_reboot_verification_requires_uuid_inode_and_birth_not_device_number() {
+        let old = ScratchIdentity {
+            dev: 42,
+            uuid: Some([1; 16]),
+            ino: 12,
+            created: Some(std::time::UNIX_EPOCH),
+        };
+        let mut new = ScratchIdentity { dev: 99, ..old };
+        assert!(old.matches_after_reboot(&new));
+        new.ino += 1;
+        assert!(!old.matches_after_reboot(&new));
+        new.ino = old.ino;
+        new.uuid = Some([2; 16]);
+        assert!(!old.matches_after_reboot(&new));
+        new.uuid = old.uuid;
+        new.created = None;
+        assert!(!old.matches_after_reboot(&new));
+        let legacy: ScratchIdentity = serde_json::from_str(
+            r#"{"dev":42,"ino":12,"created":{"secs_since_epoch":0,"nanos_since_epoch":0}}"#,
+        )
+        .unwrap();
+        assert!(!legacy.matches_after_reboot(&old));
+    }
+
+    #[test]
+    fn fresh_default_overlay_preserves_existing_work() -> anyhow::Result<()> {
+        let base = tempfile::tempdir()?;
+        let target = base.path().join("mount");
+        let dirs = overlay_dirs(target.to_str().unwrap(), None, "vol");
+        assert_eq!(dirs.clone().fresh_scratch()?, dirs);
+        fs::create_dir(&dirs.work)?;
+        let fresh = dirs.clone().fresh_scratch()?;
+        assert_ne!(fresh.work, dirs.work);
+        assert_ne!(fresh.upper, dirs.upper);
+        assert_eq!(fresh.lower, dirs.lower);
+        assert!(Path::new(&dirs.work).is_dir());
+
+        let configured = overlay_dirs(target.to_str().unwrap(), base.path().to_str(), "vol");
+        let stale = configured.scratch_root.as_ref().unwrap();
+        fs::write(stale, b"other owner")?;
+        let fresh = configured.clone().fresh_scratch()?;
+        assert_ne!(fresh.scratch_root, configured.scratch_root);
+        assert_eq!(fs::read(stale)?, b"other owner");
+        Ok(())
+    }
+
+    #[test]
     fn reboot_cleanup_verifies_scratch_and_never_recurses_into_root() -> anyhow::Result<()> {
         let base = tempfile::tempdir()?;
         let dirs = overlay_dirs("/pod/mount", base.path().to_str(), "vol");
@@ -1181,7 +1284,10 @@ mod tests {
         assert!(dirs.cleanup_after_reboot(Some(&saved)).is_err());
         assert!(other.is_file());
         fs::remove_file(other)?;
-        if saved.iter().all(|id| id.created.is_some()) {
+        if saved
+            .iter()
+            .all(|id| id.created.is_some() && id.uuid.is_some())
+        {
             dirs.cleanup_after_reboot(Some(&saved))?;
             assert!(!Path::new(dirs.scratch_root.as_ref().unwrap()).exists());
         } else {

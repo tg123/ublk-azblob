@@ -342,14 +342,18 @@ cache — for example `BufferedBackend` (memory) → `FileCacheBackend` (local d
 → `AzurePageBlobBackend` (blob).  The local-disk cache persists its `present` /
 `dirty` page bitmaps so that **dirty pages survive a restart**: on startup the
 cache is recovered from disk and dirty pages are flushed only with a blob
-lease and a matching ETag. Clean pages survive a restart too, including in
+lease and a matching ETag or proven writer continuity. Clean pages survive a restart too, including in
 read-write mode. `FileCacheBackend` records the blob **ETag** (via the
 `BlobBackend::etag` accessor) after each flush and, on reopen, reuses the cached
 clean pages only when the live ETag still matches (proving no external change);
-on a mismatch the stale clean pages are dropped. If there are dirty pages and
-the recorded ETag is missing or differs, startup stops without replaying or
-discarding them. Preserve that cache for manual reconciliation with the blob;
-do not copy it over a newer writer's data.
+on a mismatch the stale clean pages are dropped. Each flush checkpoints the
+authoritative ETag after all concurrent uploads settle, even on partial failure.
+If a crash interrupted that checkpoint, the driver can recover dirty pages
+by renewing the same expired lease. Azure permits this only if no write or
+other lease intervened. Keep the private `<name>.lease` file with its cache
+and use the same lease duration. If neither the ETag nor lease continuity
+can be verified, startup stops. Preserve the cache for manual reconciliation
+rather than replaying it over a newer writer's data.
 
 A future SDK upgrade only requires modifying `src/backend/azure.rs`.
 

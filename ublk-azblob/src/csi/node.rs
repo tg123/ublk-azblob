@@ -276,6 +276,16 @@ impl Node for NodeService {
 
         let encrypted = encryption::enabled(&req.volume_context)
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let broker_volume = if encrypted {
+            super::publish_backing_id(&req.volume_id, &req.volume_context)
+                .map_err(|e| Status::invalid_argument(e.to_string()))?
+        } else if super::snapshot_handle(&req.volume_id) {
+            return Err(Status::invalid_argument(
+                "encrypted snapshot requires LUKS2",
+            ));
+        } else {
+            String::new()
+        };
         // Move the per-volume guard into the blocking task so cancellation
         // cannot let a retry race the rest of this publish.
         let mut volume = self.volumes.lock(&req.volume_id, &req.target_path).await;
@@ -414,11 +424,15 @@ impl Node for NodeService {
                     )));
                 }
             }
-            Some(mount::overlay_dirs(
-                &target,
-                scratch_base,
-                encrypted_instance.as_deref().unwrap_or(&volume_id),
-            ))
+            Some(
+                mount::overlay_dirs(
+                    &target,
+                    scratch_base,
+                    encrypted_instance.as_deref().unwrap_or(&volume_id),
+                )
+                .fresh_scratch()
+                .map_err(|e| Status::internal(format!("select overlay scratch: {e:#}")))?,
+            )
         } else {
             None
         };
@@ -436,10 +450,10 @@ impl Node for NodeService {
             .get("initializeLuks")
             .is_some_and(|s| s == "true");
         if let Some(cache_id) = encrypted_instance {
-            let (snapshot, account, container, blob) = super::parse_volume_id(&volume_id)
+            let (_, account, container, blob) = super::parse_volume_id(&broker_volume)
                 .map_err(|e| Status::invalid_argument(e.to_string()))?;
             if node_id.is_empty()
-                || snapshot != device_read_only
+                || volume_id.starts_with(super::RO_VOLUME_ID_PREFIX) != device_read_only
                 || from_template
                 || [
                     ("account", &account),
@@ -525,6 +539,7 @@ impl Node for NodeService {
                         &raw_device,
                         &node_id,
                         &volume_id,
+                        &broker_volume,
                         readonly,
                         initialize,
                         |preparation| {

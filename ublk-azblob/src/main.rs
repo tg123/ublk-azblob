@@ -33,7 +33,7 @@ use auth::{AuthConfig, UserAssignedIdentity};
 use backend::{
     azure::AzurePageBlobBackend,
     buffered::{BufferedBackend, BufferedConfig},
-    file::{FileCacheBackend, FileCacheConfig},
+    file::{CacheWriter, FileCacheBackend, FileCacheConfig},
     BlobBackend,
 };
 use clap::{Parser, Subcommand};
@@ -681,6 +681,26 @@ async fn main() -> anyhow::Result<()> {
 
             let actual_size = azure_backend.size().await.context("get blob size")?;
             info!(size = actual_size, "blob ready");
+            let cache_name = cache_instance
+                .as_ref()
+                .map(|s| sanitize_cache_component(s))
+                .unwrap_or_else(|| cache_file_name(&loc.container, &loc.blob));
+            let generation = if cache_dir.is_some() && !read_only {
+                azure_backend.cache_generation().await?
+            } else {
+                None
+            };
+            let cache_name = match generation {
+                Some(id) => format!("{cache_name}-{id}"),
+                None => cache_name,
+            };
+            // Hold exclusive ownership until the device and lease are gone.
+            let writer = cache_dir
+                .as_deref()
+                .filter(|_| !read_only)
+                .map(|dir| CacheWriter::lock(dir, &cache_name, lease_duration_secs))
+                .transpose()?;
+            let previous = writer.as_ref().and_then(CacheWriter::previous);
 
             // Acquire the blob lock (and, with --coordination, the cluster
             // lease) before mounting, after the blob exists so its lease can be
@@ -699,6 +719,7 @@ async fn main() -> anyhow::Result<()> {
                         lease_namespace.clone(),
                         lease_name.clone(),
                         lease_holder.clone(),
+                        previous.clone(),
                     )
                     .await
                     .context("acquire blob lock")?,
@@ -711,11 +732,12 @@ async fn main() -> anyhow::Result<()> {
             if let Some(g) = &guard {
                 azure_backend.set_lease_id(Some(g.lease_id().to_string()));
             }
-            let generation = if cache_dir.is_some() && !read_only {
-                azure_backend.cache_generation().await?
-            } else {
-                None
-            };
+            if writer.is_some() {
+                anyhow::ensure!(
+                    generation == azure_backend.cache_generation().await?,
+                    "backing blob was reprovisioned during lease acquisition"
+                );
+            }
             let backend: Arc<dyn BlobBackend> = azure_backend;
 
             // Optional local-disk cache layer (memory → local disk → blob).
@@ -727,14 +749,7 @@ async fn main() -> anyhow::Result<()> {
                     .clone()
                     .map(|s| sanitize_cache_component(&s))
                     .unwrap_or_else(|| default_name.clone());
-                let name = cache_instance
-                    .clone()
-                    .map(|s| sanitize_cache_component(&s))
-                    .unwrap_or_else(|| default_name.clone());
-                let name = match generation {
-                    Some(id) => format!("{name}-{id}"),
-                    None => name,
-                };
+                let name = cache_name;
                 // Cross-process page sharing is forced OFF in the shipped binary
                 // for now: a snapshot read cache and a pre-upload write cache are
                 // both single-owner, so the cache never publishes to or reads
@@ -766,6 +781,9 @@ async fn main() -> anyhow::Result<()> {
                     .etag()
                     .await?
                     .context("missing blob ETag for cache recovery")?;
+                let resumed = guard
+                    .as_ref()
+                    .is_some_and(|g| previous.as_deref() == Some(g.lease_id()));
                 let (cache, recovered_dirty) = FileCacheBackend::open(
                     backend,
                     FileCacheConfig {
@@ -778,8 +796,12 @@ async fn main() -> anyhow::Result<()> {
                     },
                     actual_size,
                     Some(current_etag),
+                    resumed,
                 )
                 .context("open local-disk cache")?;
+                if let (Some(writer), Some(guard)) = (&writer, &guard) {
+                    writer.checkpoint(guard.lease_id())?;
+                }
                 let cache: Arc<dyn BlobBackend> = Arc::new(cache);
                 // Recovered dirty pages (written before a previous restart but
                 // never flushed) are pushed to the blob now that we are back up.
@@ -894,6 +916,11 @@ async fn main() -> anyhow::Result<()> {
                     .context("ublk target")
             };
 
+            // If shutdown interrupted cached uploads, allow the finite lease
+            // to expire instead of destroying the proof needed for recovery.
+            if writer.is_some() && result.is_err() {
+                return result;
+            }
             // Release the leases so another node can take over immediately.
             if let Some(guard) = guard {
                 guard.release().await;
@@ -1169,6 +1196,7 @@ async fn acquire_lock(
     lease_namespace: Option<String>,
     lease_name: Option<String>,
     lease_holder: Option<String>,
+    previous: Option<String>,
 ) -> anyhow::Result<coordination::CoordinationGuard> {
     use coordination::{CoordinationConfig, Coordinator};
     use std::time::Duration;
@@ -1176,10 +1204,9 @@ async fn acquire_lock(
     let blob = loc.blob.clone();
     let container_client = auth::build_container_client(&loc.endpoint, &loc.container, auth)
         .context("build container client for blob lock")?;
-    let blob_lock = Arc::new(backend::azure::AzureBlobLock::new(
-        container_client,
-        blob.clone(),
-    ));
+    let blob_lock = Arc::new(
+        backend::azure::AzureBlobLock::new(container_client, blob.clone()).with_previous(previous),
+    );
 
     let holder = lease_holder
         .filter(|h| !h.is_empty())

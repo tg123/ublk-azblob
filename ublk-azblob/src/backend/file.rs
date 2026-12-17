@@ -36,7 +36,7 @@ use anyhow::{bail, Context as _};
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use std::fs::{File, OpenOptions};
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
 use std::path::PathBuf;
 use tokio::sync::Mutex;
@@ -95,6 +95,65 @@ impl Default for FileCacheConfig {
     }
 }
 
+/// An interrupted flush may have committed some pages but not checkpointed
+/// their ETag. Only a successful renewal of this exact expired lease proves
+/// that the local pending writes still belong to the current writer.
+pub struct CacheWriter {
+    file: File,
+    previous: Option<String>,
+    duration: u64,
+}
+
+impl CacheWriter {
+    pub fn lock(dir: &Path, name: &str, duration: u64) -> anyhow::Result<Self> {
+        std::fs::create_dir_all(dir)?;
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(dir.join(format!("{name}.lease")))?;
+        file.try_lock()
+            .context("another writer is using this cache")?;
+        let duration = duration.clamp(15, 60);
+        let previous = if file.metadata()?.len() == 37 {
+            let mut record = [0; 37];
+            file.read_exact_at(&mut record, 0)?;
+            if record[0] as u64 == duration {
+                azure_core::Uuid::try_parse_ascii(&record[1..])
+                    .ok()
+                    .map(|id| id.to_string())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        Ok(Self {
+            file,
+            previous,
+            duration,
+        })
+    }
+
+    pub fn previous(&self) -> Option<String> {
+        self.previous.clone()
+    }
+
+    pub fn checkpoint(&self, lease: &str) -> anyhow::Result<()> {
+        if self.previous.as_deref() != Some(lease) {
+            let mut record = vec![self.duration as u8];
+            record.extend_from_slice(lease.as_bytes());
+            self.file.write_all_at(&record, 0)?;
+            self.file.set_len(record.len() as u64)?;
+            self.file.sync_all()?;
+        }
+        Ok(())
+    }
+}
+
 /// Persistent local-disk page cache wrapping any [`BlobBackend`].
 pub struct FileCacheBackend {
     inner: std::sync::Arc<dyn BlobBackend>,
@@ -114,6 +173,7 @@ pub struct FileCacheBackend {
     /// a matching token proves the backing blob was not modified externally, so
     /// the local cache can be reused; a mismatch drops the stale clean pages.
     etag_path: PathBuf,
+    flush_lock: Mutex<()>,
     state: Mutex<CacheState>,
 }
 
@@ -183,13 +243,14 @@ impl FileCacheBackend {
     /// against the token recorded the last time this cache wrote the blob: a
     /// mismatch means the blob changed externally, so the resident *clean* pages
     /// are stale and dropped (they will be re-fetched on demand). If dirty
-    /// pages exist, a mismatch instead fails the open without changing the
-    /// recorded token. Only backends without versioning may pass `None`.
+    /// pages exist, a mismatch requires proof of lease continuity (`resumed`).
+    /// Only backends without versioning may pass `None`.
     pub fn open(
         inner: std::sync::Arc<dyn BlobBackend>,
         cfg: FileCacheConfig,
         dev_size: u64,
         current_etag: Option<String>,
+        resumed: bool,
     ) -> anyhow::Result<(Self, u64)> {
         if cfg.page_size == 0 || !cfg.page_size.is_multiple_of(512) {
             bail!(
@@ -251,7 +312,7 @@ impl FileCacheBackend {
         // reacquiring its lease does not prove continuous ownership.
         if let Some(current) = &current_etag {
             if recorded_etag.as_deref() != Some(current.as_str()) {
-                if recovered_dirty > 0 {
+                if recovered_dirty > 0 && !resumed {
                     bail!(
                         "refusing to replay {recovered_dirty} dirty pages from {}: \
                          recorded ETag is missing or differs from the live blob; \
@@ -282,7 +343,7 @@ impl FileCacheBackend {
                 }
             }
             // Record the live token so the next restart can validate against it.
-            write_recorded_etag(&etag_path, current);
+            write_recorded_etag(&etag_path, current)?;
         }
 
         // Unconditional open-time summary so a cache mount's reuse decision is
@@ -412,6 +473,7 @@ impl FileCacheBackend {
                 index,
                 punch_hole_supported,
                 etag_path,
+                flush_lock: Mutex::new(()),
                 state: Mutex::new(state),
             },
             recovered_dirty,
@@ -449,13 +511,6 @@ impl FileCacheBackend {
         // it.  A fresh token is recorded on the next flush.
         self.forget_recorded_etag();
         Ok(())
-    }
-
-    /// Persist `etag` as the validity token the resident clean pages correspond
-    /// to.  Best-effort: a failure only forces the next restart to re-fetch the
-    /// clean pages (the safe direction), so it is logged rather than fatal.
-    fn persist_etag(&self, etag: &str) {
-        write_recorded_etag(&self.etag_path, etag);
     }
 
     /// Remove the recorded validity token (best-effort), e.g. after the blob is
@@ -1229,6 +1284,8 @@ impl BlobBackend for FileCacheBackend {
     }
 
     async fn flush(&self) -> anyhow::Result<()> {
+        // Serialize checkpoints, not individual page uploads or new writes.
+        let _flush = self.flush_lock.lock().await;
         // Snapshot the set of dirty pages under a brief lock, then upload them to
         // the inner backend *concurrently*, fanned out to
         // `cpu_count().max(CACHE_FLUSH_MIN_CONCURRENCY)` in-flight uploads.
@@ -1247,6 +1304,7 @@ impl BlobBackend for FileCacheBackend {
         };
 
         let flushed_any = !dirty.is_empty();
+        let mut first_err: Option<anyhow::Error> = None;
         if flushed_any {
             // Match the central I/O gateway's concurrency budget (which auto-sizes
             // to the logical CPU count) so the flush fully saturates it. The
@@ -1318,7 +1376,6 @@ impl BlobBackend for FileCacheBackend {
             }))
             .buffer_unordered(concurrency);
 
-            let mut first_err: Option<anyhow::Error> = None;
             while let Some(res) = stream.next().await {
                 if let Err(e) = res {
                     if first_err.is_none() {
@@ -1326,28 +1383,27 @@ impl BlobBackend for FileCacheBackend {
                     }
                 }
             }
-            if let Some(e) = first_err {
-                return Err(e);
-            }
         }
 
-        // Propagate to the inner backend in case it buffers too.
-        self.inner.flush().await?;
-
-        // Flushing mutates the blob, changing its validity token.  Record the
-        // new token so a later restart can tell *our own* flush apart from an
-        // external modification and safely reuse the now-clean local cache.
-        if flushed_any {
-            match self.inner.etag().await {
-                Ok(Some(etag)) => self.persist_etag(&etag),
-                Ok(None) => {}
-                Err(err) => warn!(
-                    %err,
-                    "failed to read backing store etag after flush (non-fatal)"
-                ),
+        // Even a partial batch may have changed the blob. Checkpoint after
+        // all uploads finish, including when some will need to be retried.
+        let checkpoint = async {
+            self.inner.flush().await?;
+            if flushed_any {
+                if let Some(etag) = self.inner.etag().await? {
+                    write_recorded_etag(&self.etag_path, &etag)?;
+                }
             }
+            Ok::<_, anyhow::Error>(())
         }
-        Ok(())
+        .await;
+        if let Some(upload) = first_err {
+            if let Err(e) = checkpoint {
+                warn!(error = %e, "checkpoint after partial flush failed");
+            }
+            return Err(upload);
+        }
+        checkpoint
     }
 
     async fn delete(&self) -> anyhow::Result<()> {
@@ -1404,23 +1460,19 @@ fn read_recorded_etag(path: &Path) -> Option<String> {
     }
 }
 
-/// Persist `etag` to `<name>.etag` (with `fsync`). On failure a later
-/// restart must re-fetch clean pages or refuse to replay dirty pages.
-fn write_recorded_etag(path: &Path, etag: &str) {
-    let write = || -> std::io::Result<()> {
-        let f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(path)?;
-        f.write_all_at(etag.as_bytes(), 0)?;
-        f.set_len(etag.len() as u64)?;
-        f.sync_data()?;
-        Ok(())
-    };
-    if let Err(err) = write() {
-        warn!(path = %path.display(), %err, "failed to persist cache etag (non-fatal)");
-    }
+fn write_recorded_etag(path: &Path, etag: &str) -> anyhow::Result<()> {
+    let temp = path.with_extension("etag.tmp");
+    let f = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&temp)?;
+    f.write_all_at(etag.as_bytes(), 0)?;
+    f.sync_all()?;
+    std::fs::rename(&temp, path)?;
+    File::open(path.parent().context("missing cache directory")?)?.sync_all()?;
+    Ok(())
 }
 
 /// Clear the `present` bit of every page that is present **and clean** (not
@@ -1617,6 +1669,7 @@ mod tests {
             },
             dev_size,
             None,
+            false,
         )
         .unwrap()
     }
@@ -1643,6 +1696,7 @@ mod tests {
             },
             dev_size,
             None,
+            false,
         )
         .unwrap()
     }
@@ -2557,6 +2611,7 @@ mod tests {
             },
             dev_size,
             etag,
+            false,
         )
     }
 
@@ -3047,12 +3102,14 @@ mod tests {
     struct EtagMem {
         inner: Arc<MemBackend>,
         rev: std::sync::atomic::AtomicU64,
+        fail_second: std::sync::atomic::AtomicBool,
     }
     impl EtagMem {
         fn new(size: u64) -> Arc<Self> {
             Arc::new(Self {
                 inner: Arc::new(MemBackend::new(size).unwrap()),
                 rev: std::sync::atomic::AtomicU64::new(1),
+                fail_second: std::sync::atomic::AtomicBool::new(false),
             })
         }
         fn bump(&self) {
@@ -3069,6 +3126,9 @@ mod tests {
             self.inner.read(offset, len).await
         }
         async fn write(&self, offset: u64, data: Bytes) -> anyhow::Result<()> {
+            if offset == 512 && self.fail_second.load(std::sync::atomic::Ordering::SeqCst) {
+                bail!("second upload failed");
+            }
             self.bump();
             self.inner.write(offset, data).await
         }
@@ -3112,8 +3172,70 @@ mod tests {
             },
             dev_size,
             current_etag,
+            false,
         )
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn partial_flush_checkpoints_successful_uploads_and_preserves_pending_bytes(
+    ) -> anyhow::Result<()> {
+        let dir = tmp_dir("partial-flush");
+        let inner = EtagMem::new(1024);
+        let (cache, _) = open_validated(inner.clone(), &dir, 512, 1024).await;
+        cache.write(0, Bytes::from(vec![7; 1024])).await?;
+        inner
+            .fail_second
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(cache.flush().await.is_err());
+        drop(cache);
+        let (reopened, dirty) = try_open_validated(inner.clone(), &dir, 512, 1024).await?;
+        assert_eq!(dirty, 1);
+        inner
+            .fail_second
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        reopened.flush().await?;
+        assert_eq!(inner.read(0, 1024).await?, Bytes::from(vec![7; 1024]));
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn interrupted_upload_replays_only_after_lease_continuity() -> anyhow::Result<()> {
+        let dir = tmp_dir("interrupted-flush");
+        let owner = CacheWriter::lock(&dir, "test", 60)?;
+        assert!(CacheWriter::lock(&dir, "test", 60).is_err());
+        let lease = azure_core::Uuid::new_v4().to_string();
+        owner.checkpoint(&lease)?;
+        let inner = EtagMem::new(1024);
+        let (cache, _) = open_validated(inner.clone(), &dir, 512, 1024).await;
+        cache.write(0, Bytes::from(vec![7; 1024])).await?;
+        // The first page committed, but the process died before advancing .etag.
+        inner.write(0, Bytes::from(vec![7; 512])).await?;
+        drop(cache);
+        drop(owner);
+        let owner = CacheWriter::lock(&dir, "test", 60)?;
+        assert!(try_open_validated(inner.clone(), &dir, 512, 1024)
+            .await
+            .is_err());
+        let cfg = FileCacheConfig {
+            dir: dir.clone(),
+            name: "test".into(),
+            page_size: 512,
+            ..Default::default()
+        };
+        let (cache, dirty) = FileCacheBackend::open(
+            inner.clone(),
+            cfg,
+            1024,
+            inner.etag().await?,
+            owner.previous().as_deref() == Some(&lease),
+        )?;
+        assert_eq!(dirty, 2);
+        cache.flush().await?;
+        assert_eq!(inner.read(0, 1024).await?, Bytes::from(vec![7; 1024]));
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     /// Reproduces the PR #23 cache-reload scenario WITHOUT ublk/k8s: write through

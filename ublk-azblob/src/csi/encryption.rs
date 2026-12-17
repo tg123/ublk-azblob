@@ -384,6 +384,7 @@ pub fn open(
     device: &str,
     node: &str,
     volume: &str,
+    broker_volume: &str,
     readonly: bool,
     may_format: bool,
     verify_blank: impl FnOnce(Option<(u64, u64)>) -> Result<()>,
@@ -391,7 +392,7 @@ pub fn open(
     let (wrapped, mkfs_pending, init) = envelope(device, may_format && !readonly, verify_blank)?;
     let key = tokio::runtime::Handle::current().block_on(keys::unlock(
         node.to_owned(),
-        super::backing_id(volume)?.1.to_owned(),
+        broker_volume.to_owned(),
         wrapped,
     ))?;
     initialize(device, &key, init)?;

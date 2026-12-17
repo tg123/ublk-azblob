@@ -355,6 +355,7 @@ impl Controller for ControllerService {
                 // golden image) applies to read-only template mounts too.
                 forward_tuning(&req.parameters, &mut volume_context);
                 let volume_id = if encrypted {
+                    volume_context.insert("snapshotPv".into(), pv_name.clone());
                     super::encrypted_snapshot_id(
                         &make_volume_id(&tmpl.account, &tmpl.container, &tmpl.blob),
                         pv_name,
@@ -499,6 +500,9 @@ impl Controller for ControllerService {
         if req.volume_id.is_empty() {
             return Err(Status::invalid_argument("volume id is required"));
         }
+        if super::snapshot_handle(&req.volume_id) {
+            return Ok(Response::new(DeleteVolumeResponse {}));
+        }
         let (read_only, account, container, blob) = parse_volume_id(&req.volume_id)
             .map_err(|e| Status::invalid_argument(format!("{e:#}")))?;
 
@@ -634,6 +638,19 @@ impl Controller for ControllerService {
 mod tests {
     use super::*;
     use crate::csi::proto::CapacityRange;
+
+    #[tokio::test]
+    async fn deleting_opaque_snapshot_does_not_require_blob_access() {
+        let controller = ControllerService::new(DriverConfig::default());
+        let request = DeleteVolumeRequest {
+            volume_id: crate::csi::encrypted_snapshot_id("account/container/disk", "pv", "snap"),
+            ..Default::default()
+        };
+        controller
+            .delete_volume(Request::new(request))
+            .await
+            .unwrap();
+    }
 
     #[tokio::test]
     async fn new_luks_disk_requires_capacity_before_alignment() {
