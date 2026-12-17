@@ -30,7 +30,10 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::{sync::mpsc, time::timeout};
+use tokio::{
+    sync::mpsc,
+    time::{timeout, timeout_at, Instant},
+};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{
     transport::{
@@ -267,7 +270,7 @@ pub async fn unlock(node: String, volume: String, wrapped: Vec<u8>) -> Result<Un
         initialize: wrapped.is_empty(),
     };
     let channel = channel(&url, ca.as_deref())?;
-    timeout(TIMEOUT, exchange(channel, handle, access, wrapped)).await?
+    exchange(channel, handle, access, wrapped).await
 }
 
 async fn exchange(
@@ -276,12 +279,19 @@ async fn exchange(
     access: Access,
     wrapped: Vec<u8>,
 ) -> Result<Unlock> {
+    // Share the deadline without cancelling the quote's kill-and-reap cleanup.
+    let deadline = Instant::now() + TIMEOUT;
     let (tx, rx) = mpsc::channel(1);
-    let mut stream = KeyBrokerClient::new(channel)
-        .release(ReceiverStream::new(rx))
-        .await?
-        .into_inner();
-    let nonce = stream.message().await?.context("missing challenge")?.nonce;
+    let mut stream = timeout_at(
+        deadline,
+        KeyBrokerClient::new(channel).release(ReceiverStream::new(rx)),
+    )
+    .await??
+    .into_inner();
+    let nonce = timeout_at(deadline, stream.message())
+        .await??
+        .context("missing challenge")?
+        .nonce;
     ensure!(nonce.len() == 32, "invalid challenge");
     let (private, public) = Kem::gen_keypair(&mut rand::rng());
     let binding = Binding {
@@ -290,11 +300,14 @@ async fn exchange(
         wrapped,
     };
     let challenge = attestation::challenge(&nonce, &binding);
-    let proof =
-        tokio::task::spawn_blocking(move || attestation::quote(&handle, &nonce, binding)).await??;
-    tx.send(proof).await.context("send TPM quote")?;
+    let proof = attestation::quote(&handle, &nonce, binding, deadline).await?;
+    timeout_at(deadline, tx.send(proof))
+        .await?
+        .context("send TPM quote")?;
     drop(tx);
-    let reply = stream.message().await?.context("missing release")?;
+    let reply = timeout_at(deadline, stream.message())
+        .await??
+        .context("missing release")?;
     let enc = <Kem as KemTrait>::EncappedKey::from_bytes(&reply.encapsulated)
         .map_err(|_| anyhow::anyhow!("invalid release key"))?;
     let secret = Zeroizing::new(

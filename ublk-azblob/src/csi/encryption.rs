@@ -37,6 +37,10 @@ pub fn enabled(ctx: &HashMap<String, String>) -> Result<bool> {
 
 pub fn backing_size(size: u64) -> Result<u64> {
     ensure!(
+        size > 0,
+        "encrypted volume requires nonzero usable capacity"
+    );
+    ensure!(
         size <= (8 << 40) - HEADER,
         "volume plus LUKS header exceeds 8 TiB"
     );
@@ -105,12 +109,25 @@ pub fn check_memory() -> Result<()> {
     Ok(())
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq)]
 struct Token {
     #[serde(rename = "type")]
     kind: String,
     keyslots: Vec<String>,
     wrapped: String,
+    // Older tokens predate resumable initialization. Never reformat them.
+    #[serde(default)]
+    mkfs_pending: bool,
+}
+
+impl Token {
+    fn unlock_request(self, may_format: bool) -> Result<(Vec<u8>, bool)> {
+        ensure!(
+            !self.mkfs_pending || may_format,
+            "unfinished LUKS filesystem requires a writable initialization request"
+        );
+        Ok((STANDARD.decode(self.wrapped)?, self.mkfs_pending))
+    }
 }
 
 fn cryptsetup(args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
@@ -138,19 +155,39 @@ fn cryptsetup(args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
-fn envelope(device: &str, may_format: bool) -> Result<Vec<u8>> {
+fn read_token(device: &str) -> Result<Token> {
+    let raw = cryptsetup(&["token", "export", "--token-id", "0", device], &[])?;
+    let token: Token = serde_json::from_slice(&raw)?;
+    ensure!(
+        token.kind == TOKEN && !token.wrapped.is_empty(),
+        "missing ublk-azblob LUKS token"
+    );
+    Ok(token)
+}
+
+fn write_token(device: &str, token: &Token) -> Result<()> {
+    let mut args = vec!["token", "import", "--token-id", "0", "--json-file", "-"];
+    if !token.mkfs_pending {
+        args.push("--token-replace");
+    }
+    args.push(device);
+    cryptsetup(&args, &serde_json::to_vec(token)?)?;
+    File::open(device)?.sync_all()?;
+    ensure!(read_token(device)? == *token, "could not verify LUKS token");
+    Ok(())
+}
+
+fn envelope(
+    device: &str,
+    may_format: bool,
+    verify_blank: impl FnOnce() -> Result<()>,
+) -> Result<(Vec<u8>, bool)> {
     let probe = Command::new("blkid")
         .args(["-p", "-s", "TYPE", "-o", "value", device])
         .output()?;
     match probe.status.code() {
         Some(0) if probe.stdout == b"crypto_LUKS\n" => {
-            let raw = cryptsetup(&["token", "export", "--token-id", "0", device], &[])?;
-            let token: Token = serde_json::from_slice(&raw)?;
-            ensure!(
-                token.kind == TOKEN && !token.wrapped.is_empty(),
-                "missing ublk-azblob LUKS token"
-            );
-            Ok(STANDARD.decode(token.wrapped)?)
+            read_token(device)?.unlock_request(may_format)
         }
         Some(2) if may_format => {
             // A failed probe is not proof that the device is empty. Never
@@ -161,7 +198,8 @@ fn envelope(device: &str, may_format: bool) -> Result<Vec<u8>> {
                 header.iter().all(|&b| b == 0),
                 "refusing to format nonblank device"
             );
-            Ok(Vec::new())
+            verify_blank()?;
+            Ok((Vec::new(), true))
         }
         _ => bail!("expected a LUKS2 device; refusing to overwrite unknown data"),
     }
@@ -172,6 +210,7 @@ fn initialize(device: &str, key: &keys::Unlock) -> Result<()> {
         kind: TOKEN.into(),
         keyslots: vec!["0".into()],
         wrapped: STANDARD.encode(&key.wrapped),
+        mkfs_pending: true,
     };
     // The input is 256 random bits, not a human password. Avoid cryptsetup's
     // RAM-sized Argon2 benchmark inside the node plugin.
@@ -199,23 +238,17 @@ fn initialize(device: &str, key: &keys::Unlock) -> Result<()> {
         ],
         &key.secret,
     )?;
-    cryptsetup(
-        &[
-            "token",
-            "import",
-            "--token-id",
-            "0",
-            "--json-file",
-            "-",
-            device,
-        ],
-        &serde_json::to_vec(&token)?,
-    )?;
-    ensure!(
-        envelope(device, false)? == key.wrapped,
-        "could not verify LUKS token"
-    );
-    Ok(())
+    write_token(device, &token)
+}
+
+pub fn finish_initialization(device: &str, mapper: &str) -> Result<()> {
+    // Persist the filesystem before clearing the retry marker, and the
+    // cleared marker before allowing the first mount.
+    File::open(mapper)?.sync_all()?;
+    let mut token = read_token(device)?;
+    ensure!(token.mkfs_pending, "unexpected completed LUKS token");
+    token.mkfs_pending = false;
+    write_token(device, &token)
 }
 
 pub fn open(
@@ -226,11 +259,8 @@ pub fn open(
     may_format: bool,
     verify_blank: impl FnOnce() -> Result<()>,
 ) -> Result<(String, bool)> {
-    let wrapped = envelope(device, may_format && !readonly)?;
+    let (wrapped, mkfs_pending) = envelope(device, may_format && !readonly, verify_blank)?;
     let fresh = wrapped.is_empty();
-    if fresh {
-        verify_blank()?;
-    }
     let key = tokio::runtime::Handle::current().block_on(keys::unlock(
         node.to_owned(),
         volume.strip_prefix("ro:").unwrap_or(volume).to_owned(),
@@ -240,7 +270,7 @@ pub fn open(
         initialize(device, &key)?;
     }
     let mapper = activate(device, volume, readonly, &key.secret)?;
-    Ok((mapper, fresh))
+    Ok((mapper, mkfs_pending))
 }
 
 fn activate(device: &str, volume: &str, readonly: bool, secret: &[u8]) -> Result<String> {
@@ -286,10 +316,24 @@ mod tests {
             usable_size(backing_size(4096).unwrap(), true).unwrap(),
             4096
         );
+        assert!(backing_size(0).is_err());
         assert!(backing_size(8 << 40).is_err());
         assert!(usable_size(HEADER, true).is_err());
         assert_ne!(instance("ro:a/c/b", "1"), instance("ro:a/c/b", "2"));
         assert_ne!(instance("a/c/b", ""), instance("ro:a/c/b", "1"));
+    }
+
+    #[test]
+    fn only_explicitly_pending_tokens_allow_mkfs_retries() {
+        let legacy = r#"{"type":"ublk-azblob","keyslots":["0"],"wrapped":"Kg=="}"#;
+        let token = || serde_json::from_str::<Token>(legacy).unwrap();
+        assert_eq!(token().unlock_request(true).unwrap(), (vec![42], false));
+        let pending = || Token {
+            mkfs_pending: true,
+            ..token()
+        };
+        assert!(pending().unlock_request(false).is_err());
+        assert_eq!(pending().unlock_request(true).unwrap(), (vec![42], true));
     }
 
     #[test]
@@ -308,8 +352,7 @@ mod tests {
         let write = (|| -> Result<()> {
             let file = File::options().write(true).open(&device)?;
             file.write_all_at(&block, 0)?;
-            file.sync_all()?;
-            Ok(())
+            finish_initialization(path, &device)
         })();
         close(&device)?;
         write?;
@@ -340,17 +383,30 @@ mod tests {
         let f = tempfile::NamedTempFile::new().unwrap();
         f.as_file().set_len(64 << 20).unwrap();
         let path = f.path().to_str().unwrap();
-        assert!(envelope(path, false).is_err());
-        assert!(envelope(path, true).unwrap().is_empty());
+        let unexpected = || panic!("must not check blank storage on an existing volume");
+        assert!(envelope(path, false, unexpected).is_err());
+        assert!(envelope(path, true, || bail!("wrong endpoint")).is_err());
+        assert_eq!(envelope(path, true, || Ok(())).unwrap(), (vec![], true));
         f.as_file().write_all_at(&[1], 4096).unwrap();
-        assert!(envelope(path, true).is_err());
+        assert!(envelope(path, true, unexpected).is_err());
         f.as_file().write_all_at(&[0], 4096).unwrap();
         let key = keys::Unlock {
             secret: zeroize::Zeroizing::new(rand::random::<[u8; 32]>().to_vec()),
             wrapped: vec![42; 256],
         };
         initialize(path, &key).unwrap();
-        assert_eq!(envelope(path, false).unwrap(), key.wrapped);
+        assert!(envelope(path, false, unexpected).is_err());
+        assert_eq!(
+            envelope(path, true, unexpected).unwrap(),
+            (key.wrapped.clone(), true)
+        );
+        finish_initialization(path, path).unwrap();
+        for may_format in [true, false] {
+            assert_eq!(
+                envelope(path, may_format, unexpected).unwrap(),
+                (key.wrapped.clone(), false)
+            );
+        }
         cryptsetup(
             &["open", "--test-passphrase", "--key-file", "-", path],
             &key.secret,

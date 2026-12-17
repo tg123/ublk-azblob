@@ -87,11 +87,7 @@ async fn tpm_grpc_release() -> Result<()> {
         volume: "a/c/blob".into(),
         initialize: true,
     };
-    let initial = timeout(
-        TIMEOUT,
-        exchange(client.clone(), handle.clone(), access.clone(), vec![]),
-    )
-    .await??;
+    let initial = exchange(client.clone(), handle.clone(), access.clone(), vec![]).await?;
     access.initialize = false;
     let reopen = exchange(
         client.clone(),
@@ -118,7 +114,8 @@ async fn tpm_grpc_release() -> Result<()> {
 
     let mut binding = Binding::default();
     let nonce = [3; 32];
-    let proof = attestation::quote(&handle, &nonce, binding.clone())?;
+    let proof =
+        attestation::quote(&handle, &nonce, binding.clone(), Instant::now() + TIMEOUT).await?;
     attestation::verify(
         &proof,
         &attestation::challenge(&nonce, &binding),

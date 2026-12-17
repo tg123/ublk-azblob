@@ -511,7 +511,7 @@ pub fn mount(
 ///     under an operator-chosen base (`overlayScratchDir`), on that base's
 ///     filesystem — not on the target's — and are pruned explicitly via
 ///     `scratch_root` on teardown so nothing leaks.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct OverlayDirs {
     /// Read-only mount point of the immutable lower filesystem.
     pub lower: String,
@@ -646,7 +646,7 @@ pub fn umount_overlay(target: &str, dirs: &OverlayDirs) -> anyhow::Result<()> {
 
 /// Unmount `target` (idempotent: a "not mounted" result is treated as success).
 pub fn umount(target: &str) -> anyhow::Result<()> {
-    if !Path::new(target).exists() {
+    if !Path::new(target).try_exists()? {
         return Ok(());
     }
     let output = Command::new("umount")
@@ -692,17 +692,7 @@ fn run(cmd: &str, args: &[&str]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Persisted, node-local record of a published volume, written next to the CSI
-/// target on `NodePublishVolume` and reloaded on node-plugin startup.
-///
-/// The node service keeps its live volume table (`volume_id → device/child`)
-/// only in memory, so a plugin restart loses it while the detached device child
-/// keeps running (so active mounts survive the restart). Without a way to
-/// re-associate the surviving device with its `volume_id`, a later
-/// `NodeUnpublishVolume` cannot tear the device / overlay lower down and it
-/// leaks (the kubelet volume reconciler then keeps probing the orphaned device,
-/// logging `Buffer I/O error … async page read`). This record lets startup
-/// recovery rebuild that association from the still-present mount.
+/// Legacy metadata sidecar for mounts published before the node journal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VolumeMeta {
     pub volume_id: String,
@@ -733,6 +723,7 @@ pub fn meta_path(target: &str) -> std::path::PathBuf {
 impl VolumeMeta {
     /// Serialize to a simple tab-separated `key\tvalue` line format (no external
     /// serialization dependency; paths never contain tabs or newlines).
+    #[cfg(test)]
     pub fn serialize(&self) -> String {
         let mut s = String::new();
         s.push_str(&format!("volume_id\t{}\n", self.volume_id));
@@ -788,6 +779,7 @@ impl VolumeMeta {
 
 /// Write the metadata sidecar for `target` atomically (temp file + rename) so a
 /// crash mid-write never leaves a torn record.
+#[cfg(test)]
 pub fn write_volume_meta(target: &str, meta: &VolumeMeta) -> anyhow::Result<()> {
     let path = meta_path(target);
     let tmp = path.with_extension("tmp");
@@ -872,33 +864,71 @@ pub fn our_target_mounts(entries: &[MountEntry]) -> Vec<String> {
     targets
 }
 
-/// Read `/proc/self/mountinfo` and return this driver's live target mountpoints.
-pub fn scan_our_targets() -> Vec<String> {
-    match std::fs::read_to_string("/proc/self/mountinfo") {
-        Ok(content) => our_target_mounts(&parse_mountinfo(&content)),
-        Err(e) => {
-            warn!(error = %e, "could not read /proc/self/mountinfo for recovery");
-            Vec::new()
-        }
-    }
+/// A read error is not evidence that a volume is unmounted.
+pub fn mounts() -> anyhow::Result<Vec<MountEntry>> {
+    Ok(parse_mountinfo(&std::fs::read_to_string(
+        "/proc/self/mountinfo",
+    )?))
 }
 
-/// Whether process `pid` is currently alive (`kill(pid, 0)` succeeds).
-pub fn pid_alive(pid: u32) -> bool {
-    // SAFETY: `kill` with signal 0 only probes for the process; no signal sent.
-    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+/// Linux /proc/PID/stat field 22. The command in parentheses can contain ')'.
+pub fn start_time(pid: u32) -> std::io::Result<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))?;
+    stat.rsplit_once(')')
+        .and_then(|(_, rest)| rest.split_whitespace().nth(19))
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| std::io::Error::other("missing process start time"))
 }
 
-/// Poll until `pid` exits or `timeout` elapses. Returns `true` if it exited.
-pub fn wait_pid_exit(pid: u32, timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if !pid_alive(pid) {
-            return true;
+/// Pin the process before checking its identity so PID reuse cannot redirect
+/// the signal. The caller has already checked that this is the same boot.
+pub fn stop_recovered(pid: u32, started: u64) -> anyhow::Result<()> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    // SAFETY: pidfd_open returns a fresh descriptor on success.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    if fd < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ESRCH) {
+            return Ok(());
         }
-        std::thread::sleep(Duration::from_millis(100));
+        return Err(err.into());
     }
-    !pid_alive(pid)
+    // SAFETY: this is the sole owner of the valid descriptor returned above.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+    match start_time(pid) {
+        Ok(current) if current != started => return Ok(()),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    }
+    // SAFETY: fd is pinned above and no siginfo is supplied.
+    if unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            fd.as_raw_fd(),
+            libc::SIGINT,
+            std::ptr::null::<libc::siginfo_t>(),
+            0,
+        )
+    } < 0
+    {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::ESRCH) {
+            return Err(err.into());
+        }
+    }
+    let mut poll = libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one valid pollfd, kept alive for the duration of the call.
+    let rc = unsafe { libc::poll(&mut poll, 1, 30_000) };
+    anyhow::ensure!(
+        rc > 0 && poll.revents & libc::POLLIN != 0,
+        "failed waiting for device child {pid} to exit"
+    );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1242,16 +1272,14 @@ mod tests {
     }
 
     #[test]
-    fn pid_alive_and_wait_pid_exit() {
-        // This process is alive; a reaped/never-used high pid is not.
-        assert!(pid_alive(std::process::id()));
-        // Spawn a short-lived child, wait for it, then confirm it's gone.
-        let mut child = Command::new("true").spawn().expect("spawn true");
+    fn recovered_child_signal_requires_matching_start_time() {
+        let mut child = Command::new("sleep").arg("60").spawn().unwrap();
         let pid = child.id();
+        let started = start_time(pid).unwrap();
+        stop_recovered(pid, started + 1).unwrap();
+        assert!(child.try_wait().unwrap().is_none());
+        stop_recovered(pid, started).unwrap();
         child.wait().unwrap();
-        assert!(
-            wait_pid_exit(pid, Duration::from_secs(2)),
-            "reaped pid must read as exited"
-        );
+        stop_recovered(pid, started).unwrap();
     }
 }

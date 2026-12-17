@@ -32,6 +32,7 @@ mod encryption;
 pub mod identity;
 pub mod mount;
 pub mod node;
+mod recovery;
 
 /// Generated CSI v1 protobuf / gRPC bindings (`csi.v1` package).
 #[allow(
@@ -141,6 +142,7 @@ impl std::str::FromStr for Role {
 /// carried in the CSI volume id / volume context; this struct holds the
 /// account-wide settings that are the same for the whole driver deployment.
 #[derive(Debug, Clone)]
+#[cfg_attr(test, derive(Default))]
 pub struct DriverConfig {
     /// Azure Storage account name.
     pub account: String,
@@ -195,10 +197,13 @@ pub async fn run_csi(
     }
     if matches!(role, Role::Node | Role::All) {
         info!(node_id = %node_id, "enabling CSI node service");
-        let node = node::NodeService::new(node_id, config);
-        // Re-adopt any volumes whose device survived a previous plugin instance,
-        // so their NodeUnpublishVolume still tears the device/overlay down.
-        node.recover();
+        // The chart mounts the driver-specific hostPath at the socket directory.
+        let state = endpoint
+            .strip_prefix("unix://")
+            .and_then(|socket| Path::new(socket).parent())
+            .unwrap_or_else(|| Path::new("/var/lib/ublk-azblob"))
+            .join(".ublk-recovery");
+        let node = node::NodeService::new(node_id, config, &state)?;
         builder = builder.add_service(NodeServer::new(node));
     }
 

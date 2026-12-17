@@ -213,9 +213,22 @@ impl Controller for ControllerService {
             .as_ref()
             .map(|c| c.required_bytes)
             .unwrap_or(0);
-        let size = round_up_512(requested.max(0) as u64);
         let encrypted = super::encryption::enabled(&req.parameters)
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        // round_up_512 has a one-sector minimum. Do not turn an omitted
+        // capacity into a successful allocation for an empty new LUKS disk.
+        if encrypted
+            && requested <= 0
+            && req
+                .parameters
+                .get(PARAM_TEMPLATE_BLOB_URL)
+                .is_none_or(String::is_empty)
+        {
+            return Err(Status::invalid_argument(
+                "new encrypted volumes require positive required_bytes",
+            ));
+        }
+        let size = round_up_512(requested.max(0) as u64);
 
         // The external-provisioner injects PVC/PV metadata as parameters.
         let pvc_name = req
@@ -608,5 +621,29 @@ impl Controller for ControllerService {
         _request: Request<ControllerModifyVolumeRequest>,
     ) -> Result<Response<ControllerModifyVolumeResponse>, Status> {
         Err(Status::unimplemented("ControllerModifyVolume"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::csi::proto::CapacityRange;
+
+    #[tokio::test]
+    async fn new_luks_disk_requires_capacity_before_alignment() {
+        let controller = ControllerService::new(DriverConfig::default());
+        for capacity_range in [None, Some(CapacityRange::default())] {
+            let request = CreateVolumeRequest {
+                name: "disk".into(),
+                parameters: [("encryption".into(), "luks2".into())].into(),
+                capacity_range,
+                ..Default::default()
+            };
+            let error = controller
+                .create_volume(Request::new(request))
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        }
     }
 }

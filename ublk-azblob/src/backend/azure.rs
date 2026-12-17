@@ -23,6 +23,10 @@ use azure_storage_blob::{
 };
 use bytes::Bytes;
 use futures::stream::{StreamExt as _, TryStreamExt as _};
+use quick_xml::{
+    events::{BytesStart, Event},
+    Reader,
+};
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::RwLock;
@@ -513,10 +517,10 @@ impl AzurePageBlobBackend {
             let batch = parse_page_ranges(&body).with_context(|| {
                 format!("parse Get Page Ranges body for blob '{}'", self.blob_name)
             })?;
-            ranges.extend(batch);
-            match parse_next_marker(&body) {
-                Some(m) => marker = Some(m),
-                None => break,
+            ranges.extend(batch.ranges);
+            marker = batch.next_marker;
+            if marker.is_none() {
+                break;
             }
         }
         // Batches arrive ordered, but re-sort defensively across pages.
@@ -529,66 +533,80 @@ impl AzurePageBlobBackend {
 /// Kept in sync with the `azure_storage_blob` SDK's default service version.
 const PAGE_LIST_API_VERSION: &str = "2026-04-06";
 
-/// Parse a `Get Page Ranges` XML body into `(offset, len)` data ranges.
-///
-/// The body looks like
-/// `<PageList><PageRange><Start>0</Start><End>511</End></PageRange>...</PageList>`,
-/// where `Start`/`End` are **inclusive** 512-aligned byte offsets.  `ClearRange`
-/// elements (present only in a diff response) are ignored.  Ranges are returned
-/// sorted by offset.
-fn parse_page_ranges(body: &str) -> anyhow::Result<Vec<(u64, u64)>> {
+struct PageList {
+    ranges: Vec<(u64, u64)>,
+    next_marker: Option<String>,
+}
+
+/// An empty result can authorize LUKS initialization. Accept only a complete
+/// full-list response, never a snapshot diff (`ClearRange`) or a partial parse.
+fn parse_page_ranges(body: &str) -> anyhow::Result<PageList> {
+    let mut xml = Reader::from_str(body);
+    xml.config_mut().trim_text(true);
+    xml.config_mut().expand_empty_elements = true;
+    let mut root = xml.read_event()?;
+    if let Event::Decl(decl) = root {
+        decl.version()?;
+        root = xml.read_event()?;
+    }
+    expect_page_tag(root, "PageList")?;
+
     let mut ranges = Vec::new();
-    let mut rest = body;
-    while let Some(open) = rest.find("<PageRange>") {
-        let after = &rest[open + "<PageRange>".len()..];
-        let Some(close) = after.find("</PageRange>") else {
-            bail!("unterminated <PageRange> element in Get Page Ranges response");
+    let mut next_marker = None;
+    loop {
+        let tag = match xml.read_event()? {
+            Event::End(_) => break,
+            Event::Start(tag) if tag.attributes().next().is_none() => tag,
+            _ => bail!("unexpected content in <PageList>"),
         };
-        let segment = &after[..close];
-        let start = extract_tag_u64(segment, "Start").context("missing <Start> in <PageRange>")?;
-        let end = extract_tag_u64(segment, "End").context("missing <End> in <PageRange>")?;
-        if end < start {
-            bail!("invalid page range: End ({end}) < Start ({start})");
+        match tag.name().as_ref() {
+            b"PageRange" => {
+                let start = read_page_bound(&mut xml, "Start")?;
+                let end = read_page_bound(&mut xml, "End")?;
+                let limit = end.checked_add(1).context("page range end overflow")?;
+                if limit <= start || !start.is_multiple_of(512) || !limit.is_multiple_of(512) {
+                    bail!("invalid page range: {start}..={end}");
+                }
+                if !matches!(xml.read_event()?, Event::End(_)) {
+                    bail!("unexpected content in <PageRange>");
+                }
+                ranges.push((start, limit - start));
+            }
+            b"NextMarker" if next_marker.is_none() => {
+                let raw = xml.read_text(tag.name())?;
+                if raw.contains('<') {
+                    bail!("unexpected markup in <NextMarker>");
+                }
+                next_marker = Some(quick_xml::escape::unescape(raw.trim())?.into_owned());
+            }
+            _ => bail!("unexpected element in <PageList>"),
         }
-        ranges.push((start, end - start + 1));
-        rest = &after[close + "</PageRange>".len()..];
+    }
+    if !matches!(xml.read_event()?, Event::Eof) {
+        bail!("trailing content after </PageList>");
     }
     ranges.sort_by_key(|&(start, _)| start);
-    Ok(ranges)
+    Ok(PageList {
+        ranges,
+        next_marker: next_marker.filter(|m| !m.is_empty()),
+    })
 }
 
-/// Extract a non-empty `<NextMarker>` continuation token from a `Get Page
-/// Ranges` response body, if present (an empty `<NextMarker />` means the last
-/// page).
-fn parse_next_marker(body: &str) -> Option<String> {
-    let open = "<NextMarker>";
-    let close = "</NextMarker>";
-    let start = body.find(open)? + open.len();
-    let end = body[start..].find(close)? + start;
-    let marker = body[start..end].trim();
-    if marker.is_empty() {
-        None
-    } else {
-        Some(marker.to_string())
+fn expect_page_tag<'a>(event: Event<'a>, name: &str) -> anyhow::Result<BytesStart<'a>> {
+    if let Event::Start(tag) = event {
+        if tag.name().as_ref() == name.as_bytes() && tag.attributes().next().is_none() {
+            return Ok(tag);
+        }
     }
+    bail!("expected <{name}> in Get Page Ranges response")
 }
 
-/// Extract the unsigned integer value of `<tag>NNN</tag>` from `segment`.
-fn extract_tag_u64(segment: &str, tag: &str) -> anyhow::Result<u64> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let start = segment
-        .find(&open)
-        .with_context(|| format!("missing <{tag}>"))?
-        + open.len();
-    let end = segment[start..]
-        .find(&close)
-        .with_context(|| format!("missing </{tag}>"))?
-        + start;
-    segment[start..end]
+fn read_page_bound(xml: &mut Reader<&[u8]>, name: &str) -> anyhow::Result<u64> {
+    let tag = expect_page_tag(xml.read_event()?, name)?;
+    xml.read_text(tag.name())?
         .trim()
         .parse::<u64>()
-        .with_context(|| format!("parse <{tag}> value"))
+        .with_context(|| format!("parse <{name}> value"))
 }
 
 impl AzurePageBlobBackend {
@@ -975,7 +993,7 @@ impl BlobLock for AzureBlobLock {
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_tag_u64, parse_next_marker, parse_page_ranges};
+    use super::parse_page_ranges;
 
     #[cfg(feature = "csi")]
     #[tokio::test]
@@ -1010,32 +1028,32 @@ mod tests {
 
     #[test]
     fn parse_next_marker_present_and_absent() {
-        // A non-empty marker is returned for continuation.
-        let with = "<PageList><NextMarker>2!abc=</NextMarker></PageList>";
-        assert_eq!(parse_next_marker(with).as_deref(), Some("2!abc="));
-        // An empty (or self-closing) marker means the last page.
+        let with = "<PageList><NextMarker>2!a&amp;bc=</NextMarker></PageList>";
         assert_eq!(
-            parse_next_marker("<PageList><NextMarker></NextMarker></PageList>"),
-            None
+            parse_page_ranges(with).unwrap().next_marker.as_deref(),
+            Some("2!a&bc=")
         );
-        assert_eq!(
-            parse_next_marker("<PageList><NextMarker /></PageList>"),
-            None
-        );
-        assert_eq!(parse_next_marker("<PageList />"), None);
+        for body in [
+            "<PageList><NextMarker></NextMarker></PageList>",
+            "<PageList><NextMarker /></PageList>",
+            "<PageList />",
+        ] {
+            assert_eq!(parse_page_ranges(body).unwrap().next_marker, None);
+        }
     }
 
     #[test]
     fn parse_empty_page_list() {
         let body = r#"<?xml version="1.0" encoding="utf-8"?><PageList />"#;
-        assert!(parse_page_ranges(body).unwrap().is_empty());
+        assert!(parse_page_ranges(body).unwrap().ranges.is_empty());
     }
 
     #[test]
     fn parse_single_range_inclusive_to_len() {
-        let body = "<PageList><PageRange><Start>0</Start><End>511</End></PageRange></PageList>";
+        let body =
+            "<PageList>\n  <PageRange><Start> 0 </Start><End>511</End></PageRange>\n</PageList>";
         // Inclusive [0, 511] => offset 0, len 512.
-        assert_eq!(parse_page_ranges(body).unwrap(), vec![(0, 512)]);
+        assert_eq!(parse_page_ranges(body).unwrap().ranges, vec![(0, 512)]);
     }
 
     #[test]
@@ -1045,30 +1063,41 @@ mod tests {
             <PageRange><Start>0</Start><End>511</End></PageRange>\
             </PageList>";
         assert_eq!(
-            parse_page_ranges(body).unwrap(),
+            parse_page_ranges(body).unwrap().ranges,
             vec![(0, 512), (1024, 1024)]
         );
     }
 
     #[test]
-    fn parse_ignores_clear_ranges() {
-        let body = "<PageList>\
-            <PageRange><Start>0</Start><End>511</End></PageRange>\
-            <ClearRange><Start>512</Start><End>1023</End></ClearRange>\
-            </PageList>";
-        assert_eq!(parse_page_ranges(body).unwrap(), vec![(0, 512)]);
+    fn parse_rejects_incomplete_or_unrecognized_page_lists() {
+        for body in [
+            "",
+            "<Error/>",
+            "<PageList>",
+            "<PageList></Other>",
+            "<PageList/><PageList/>",
+            "<PageList/>trailing",
+            "<PageList><Unknown /></PageList>",
+            "<PageList><PageRange attr='1'><Start>512</Start><End>1023</End></PageRange></PageList>",
+            "<PageList><ClearRange><Start>0</Start><End>511</End></ClearRange></PageList>",
+            "<PageList><PageRange><Start>512</Start></PageRange></PageList>",
+            "<PageList><PageRange><Start>0</Start><End>511</End></PageRange>",
+            "<PageList><NextMarker>abc</PageList>",
+            "<PageList><NextMarker/><NextMarker>abc</NextMarker></PageList>",
+            "<PageList><NextMarker><PageRange/></NextMarker></PageList>",
+        ] {
+            assert!(parse_page_ranges(body).is_err(), "{body}");
+        }
     }
 
     #[test]
-    fn parse_rejects_inverted_range() {
-        let body = "<PageList><PageRange><Start>512</Start><End>0</End></PageRange></PageList>";
-        assert!(parse_page_ranges(body).is_err());
-    }
-
-    #[test]
-    fn extract_tag_handles_whitespace() {
-        assert_eq!(extract_tag_u64("<Start> 42 </Start>", "Start").unwrap(), 42);
-        assert!(extract_tag_u64("<Start>42</Start>", "End").is_err());
+    fn parse_rejects_invalid_page_bounds() {
+        for (start, end) in [(512, 0), (1, 511), (0, 510), (0, u64::MAX)] {
+            let body = format!(
+                "<PageList><PageRange><Start>{start}</Start><End>{end}</End></PageRange></PageList>"
+            );
+            assert!(parse_page_ranges(&body).is_err(), "{body}");
+        }
     }
 
     // ── retry classification + backoff behaviour ───────────────────────────

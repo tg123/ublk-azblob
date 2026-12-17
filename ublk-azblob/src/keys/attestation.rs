@@ -2,7 +2,12 @@ use super::proto::{Binding, Enrollment, Proof};
 use anyhow::{ensure, Context, Result};
 use prost::Message;
 use ring::{digest, signature};
-use std::{fs, process::Command};
+use std::process::Stdio;
+use tokio::{
+    fs,
+    process::{Child, Command},
+    time::{timeout_at, Instant},
+};
 
 pub(super) fn challenge(nonce: &[u8], binding: &Binding) -> [u8; 32] {
     let mut hash = digest::Context::new(&digest::SHA256);
@@ -12,7 +17,24 @@ pub(super) fn challenge(nonce: &[u8], binding: &Binding) -> [u8; 32] {
     hash.finish().as_ref().try_into().unwrap()
 }
 
-pub(super) fn quote(handle: &str, nonce: &[u8], binding: Binding) -> Result<Proof> {
+async fn wait_for_quote(child: &mut Child, deadline: Instant) -> Result<()> {
+    let status = match timeout_at(deadline, child.wait()).await {
+        Ok(status) => status.context("wait for tpm2_quote")?,
+        Err(_) => {
+            child.kill().await.context("kill and reap tpm2_quote")?;
+            anyhow::bail!("tpm2_quote timed out");
+        }
+    };
+    ensure!(status.success(), "TPM quote failed ({status})");
+    Ok(())
+}
+
+pub(super) async fn quote(
+    handle: &str,
+    nonce: &[u8],
+    binding: Binding,
+    deadline: Instant,
+) -> Result<Proof> {
     let handle = u32::from_str_radix(handle.strip_prefix("0x").unwrap_or(handle), 16)?;
     ensure!(handle >> 24 == 0x81, "expected a persistent TPM AK handle");
     let dir = tempfile::tempdir()?;
@@ -22,7 +44,7 @@ pub(super) fn quote(handle: &str, nonce: &[u8], binding: Binding) -> Result<Proo
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect::<String>();
-    let output = Command::new("tpm2_quote")
+    let mut child = Command::new("tpm2_quote")
         .args([
             "-c",
             &format!("0x{handle:08x}"),
@@ -39,17 +61,17 @@ pub(super) fn quote(handle: &str, nonce: &[u8], binding: Binding) -> Result<Proo
         .arg(&msg)
         .arg("-s")
         .arg(&sig)
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
         .context("run tpm2_quote")?;
-    ensure!(
-        output.status.success(),
-        "TPM quote failed ({})",
-        output.status
-    );
+    wait_for_quote(&mut child, deadline).await?;
     Ok(Proof {
         binding: Some(binding),
-        quote: fs::read(msg)?,
-        signature: fs::read(sig)?,
+        quote: timeout_at(deadline, fs::read(msg)).await??,
+        signature: timeout_at(deadline, fs::read(sig)).await??,
     })
 }
 
@@ -83,6 +105,26 @@ fn check_fields(quote: &[u8], expected: &[u8; 32], pcr_digest: &[u8]) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn stalled_quote_is_killed_and_reaped() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let mut child = Command::new("sleep")
+            .arg("60")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(1);
+        let err = wait_for_quote(&mut child, deadline).await.unwrap_err();
+        assert!(err.to_string().contains("timed out"));
+        assert!(child.id().is_none());
+        assert_eq!(
+            child.try_wait().unwrap().unwrap().signal(),
+            Some(libc::SIGKILL)
+        );
+    }
 
     #[test]
     fn rejects_other_banks_selections_and_replayed_quotes() {

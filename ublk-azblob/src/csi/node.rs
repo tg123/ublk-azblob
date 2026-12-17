@@ -3,14 +3,14 @@
 //! the device down on `NodeUnpublishVolume`.
 //!
 //! Each published volume owns a child `ublk-azblob run` process that keeps the
-//! `/dev/ublkbN` device alive.  The child is tracked in an in-memory registry
-//! and signalled (`SIGINT`) to shut down cleanly on unpublish.
+//! `/dev/ublkbN` device alive. The node journal tracks this child until teardown.
 
 use std::collections::HashMap;
-use std::process::Child;
-use std::sync::{Arc, Mutex};
+use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
+use tokio::sync::Mutex;
 use tonic::{Request, Response, Status};
 use tracing::{error, info, instrument, warn};
 
@@ -23,6 +23,7 @@ use super::proto::{
     NodeStageVolumeResponse, NodeUnpublishVolumeRequest, NodeUnpublishVolumeResponse,
     NodeUnstageVolumeRequest, NodeUnstageVolumeResponse,
 };
+use super::recovery::Registry;
 use super::DriverConfig;
 use super::{encryption, mount};
 
@@ -69,121 +70,21 @@ fn cache_share_pages(ctx: &HashMap<String, String>, inherited: Option<&str>) -> 
         .unwrap_or(false)
 }
 
-/// A currently-published volume and the resources backing it.
-struct Published {
-    /// Owned child handle when *this* process spawned the device. `None` for a
-    /// volume re-adopted on startup ([`NodeService::recover`]): its child was
-    /// spawned by a prior plugin instance and survives the restart, so we only
-    /// hold its `pid`. Teardown signals `pid` in either case.
-    child: Option<Child>,
-    /// PID of the `ublk-azblob run` child serving the device.
-    pid: u32,
-    device: String,
-    target: String,
-    /// When `Some`, the volume is published through an ephemeral overlay: the
-    /// device is mounted read-only as the overlay lower and these node-local
-    /// scratch dirs hold the writable upper/work. Unpublish must tear the
-    /// overlay (and lower) down and discard the scratch.
-    overlay: Option<mount::OverlayDirs>,
-}
-
-/// Rebuild `volumes` by re-adopting each live driver mount `target` from its
-/// persisted recovery metadata. Returns the count newly re-adopted. Entries
-/// already present (or targets without a valid metadata sidecar) are skipped, so
-/// this is idempotent. Split out from [`NodeService::recover`] so the re-adoption
-/// logic can be exercised without a full node service / device.
-fn readopt_targets(volumes: &mut HashMap<String, Published>, targets: Vec<String>) -> usize {
-    let mut adopted = 0usize;
-    for target in targets {
-        let Some(meta) = mount::read_volume_meta(&target) else {
-            warn!(
-                %target,
-                "live driver mount without recoverable metadata; \
-                 unpublish may not fully tear it down"
-            );
-            continue;
-        };
-        if volumes.contains_key(&meta.volume_id) {
-            continue;
-        }
-        // Teardown SIGINTs this pid to shut the volume's `ublk-azblob` process
-        // down cleanly (flush + blob-lease release); `meta.pid` is that
-        // server/child pid, recorded at publish. Re-adoption only happens for a
-        // still-live mount, and the detached child keeps running with the same
-        // pid across a plugin restart, so `meta.pid` is valid here.
-        //
-        // For NBD, do NOT re-derive from `/sys/block/<dev>/pid`: that is the
-        // nbd-client blocked in `NBD_DO_IT`, not our server — signalling it would
-        // leave the server (and its held lease) running.
-        let pid = meta.pid;
-        info!(
-            volume_id = %meta.volume_id,
-            device = %meta.device,
-            pid,
-            %target,
-            "re-adopted volume after node-plugin restart"
-        );
-        volumes.insert(
-            meta.volume_id.clone(),
-            Published {
-                child: None,
-                pid,
-                device: meta.device,
-                target,
-                overlay: meta.overlay,
-            },
-        );
-        adopted += 1;
-    }
-    adopted
-}
-
 /// Node service implementation.
 pub struct NodeService {
     node_id: String,
     config: DriverConfig,
-    /// volume_id → published volume.
-    volumes: Arc<Mutex<HashMap<String, Published>>>,
-    /// Serialises device discovery so concurrent publishes don't race over
-    /// "which new `/dev/ublkbN` just appeared".
-    publish_lock: Arc<Mutex<()>>,
+    /// Serialize discovery and teardown, including the idempotency checks.
+    volumes: Arc<Mutex<Registry>>,
 }
 
 impl NodeService {
-    /// Build a node service for `node_id` using the driver configuration.
-    pub fn new(node_id: String, config: DriverConfig) -> Self {
-        Self {
+    pub fn new(node_id: String, config: DriverConfig, state: &Path) -> anyhow::Result<Self> {
+        Ok(Self {
             node_id,
             config,
-            volumes: Arc::new(Mutex::new(HashMap::new())),
-            publish_lock: Arc::new(Mutex::new(())),
-        }
-    }
-
-    /// Re-adopt volumes whose device survived a node-plugin restart.
-    ///
-    /// The live volume table is in-memory only, so a plugin restart empties it
-    /// while the detached device children keep serving their mounts (so active
-    /// pods are not disrupted by a plugin upgrade). Without re-adoption, a later
-    /// `NodeUnpublishVolume` for such a volume finds no record and skips teardown
-    /// — leaking the device, its child and (for overlay volumes) the read-only
-    /// lower mount; the kubelet volume reconciler then keeps probing the orphaned
-    /// device (`Buffer I/O error … async page read`).
-    ///
-    /// Recovery scans this driver's live mounts in `/proc/self/mountinfo` and,
-    /// for each, reloads the per-volume metadata sidecar written at publish time
-    /// to rebuild the `volume_id → device/child` association. Idempotent; safe to
-    /// call once at startup before serving.
-    pub fn recover(&self) {
-        let targets = mount::scan_our_targets();
-        if targets.is_empty() {
-            return;
-        }
-        let mut volumes = self.volumes.lock().unwrap();
-        let adopted = readopt_targets(&mut volumes, targets);
-        if adopted > 0 {
-            info!(adopted, "re-adopted volumes after node-plugin restart");
-        }
+            volumes: Arc::new(Mutex::new(Registry::recover(state)?)),
+        })
     }
 
     /// Build the `AZURE_STORAGE_*` environment for the child `run` process from
@@ -364,17 +265,14 @@ impl Node for NodeService {
 
         let encrypted = encryption::enabled(&req.volume_context)
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
-        // Already published to this target? Treat as success (idempotent).
-        if let Some(existing) = self.volumes.lock().unwrap().get(&req.volume_id) {
-            if existing.target == req.target_path
-                && encrypted == existing.device.starts_with(encryption::MAPPER_PREFIX)
-            {
-                info!(volume_id = %req.volume_id, "already published; idempotent success");
-                return Ok(Response::new(NodePublishVolumeResponse {}));
-            }
-            return Err(Status::failed_precondition(
-                "volume already published with a different target or encryption mode",
-            ));
+        // Move the guard into the blocking task so cancellation cannot let a
+        // second request race the rest of this publish.
+        let mut volumes = self.volumes.clone().lock_owned().await;
+        if volumes
+            .published(&req.volume_id, &req.target_path, encrypted)
+            .map_err(|e| Status::failed_precondition(e.to_string()))?
+        {
+            return Ok(Response::new(NodePublishVolumeResponse {}));
         }
 
         // Resolve filesystem type and mount flags. The controller forwards the
@@ -546,17 +444,6 @@ impl Node for NodeService {
             let cache_id = encryption::instance(&volume_id, snapshot_id);
             env.push(("UBLK_CACHE_INSTANCE".into(), cache_id));
             env.push(("UBLK_DISABLE_BLOB_LOCK".into(), "false".into()));
-            if initialize && !readonly {
-                let endpoint = req
-                    .volume_context
-                    .get("endpoint")
-                    .ok_or_else(|| Status::invalid_argument("missing encrypted volume endpoint"))?;
-                if *endpoint != super::account_endpoint(&config, &account) {
-                    return Err(Status::invalid_argument(
-                        "encrypted volume endpoint differs from configured storage",
-                    ));
-                }
-            }
         } else if initialize {
             return Err(Status::invalid_argument(
                 "initializeLuks requires encryption: luks2",
@@ -573,8 +460,6 @@ impl Node for NodeService {
                 .unwrap_or(""),
         )
         .map_err(|e| Status::invalid_argument(format!("{e:#}")))?;
-        let volumes = self.volumes.clone();
-        let publish_lock = self.publish_lock.clone();
         let use_nbd = self.config.use_nbd;
         let nbd_host = self.config.nbd_host.clone();
         let nbd_port_start = self.config.nbd_port_start;
@@ -586,11 +471,8 @@ impl Node for NodeService {
             if encrypted {
                 encryption::check_memory()?;
             }
-            // Snapshot existing devices, spawn the child, and discover the new
-            // node under a global lock so concurrent publishes don't collide.
-            let (mut child, device) = {
-                let _guard = publish_lock.lock().unwrap();
-
+            volumes.prepare(&volume_id, &target, encrypted)?;
+            let raw_device = {
                 // Build NBD listen address if NBD mode is enabled
                 let nbd_listen = if use_nbd {
                     // Allocate a unique free port per volume so multiple volumes
@@ -614,56 +496,25 @@ impl Node for NodeService {
                     Default::default()
                 };
 
-                let mut child = mount::spawn_device(size, &env, nbd_listen.clone())?;
-
-                let device = if let Some(listen_addr) = nbd_listen {
-                    // NBD mode: wait for server and connect with nbd-client
-                    info!(listen_addr = %listen_addr, "Calling wait_and_connect_nbd");
-                    match mount::wait_and_connect_nbd(&listen_addr, &mut child, DEVICE_TIMEOUT) {
-                        Ok(dev) => dev,
-                        Err(e) => {
-                            mount::signal_pid(child.id(), libc::SIGINT);
-                            let _ = child.wait();
-                            return Err(e);
-                        }
-                    }
-                } else {
-                    // ublk mode: wait for /dev/ublkbN to appear
-                    info!("Calling wait_for_new_device for ublk");
-                    match mount::wait_for_new_device(&ublk_before, &mut child, DEVICE_TIMEOUT) {
-                        Ok(dev) => dev,
-                        Err(e) => {
-                            mount::signal_pid(child.id(), libc::SIGINT);
-                            let _ = child.wait();
-                            return Err(e);
-                        }
-                    }
-                };
-
-                (child, device)
-            };
-
-            mount::drain_child_output(&mut child);
-            let raw_device = device;
-            let mut device = raw_device.clone();
-            let pid = child.id();
-            let persist = |path: &str| {
-                mount::write_volume_meta(
+                let child = mount::spawn_device(size, &env, nbd_listen.clone())?;
+                volumes.attach(
+                    &volume_id,
                     &target,
-                    &mount::VolumeMeta {
-                        volume_id: volume_id.clone(),
-                        device: path.to_string(),
-                        pid,
-                        nbd: raw_device.starts_with("/dev/nbd"),
-                        overlay: overlay_dirs.clone(),
+                    overlay_dirs.clone(),
+                    encrypted,
+                    child,
+                    |child| match nbd_listen {
+                        Some(addr) => mount::wait_and_connect_nbd(&addr, child, DEVICE_TIMEOUT),
+                        None => mount::wait_for_new_device(&ublk_before, child, DEVICE_TIMEOUT),
                     },
-                )
+                )?
             };
-            let mut persisted = false;
+
+            let mut device = raw_device.clone();
             let outcome = (|| -> anyhow::Result<()> {
                 let mut formatted = false;
                 if encrypted {
-                    let (mapper, fresh) = encryption::open(
+                    let (mapper, mkfs_pending) = encryption::open(
                         &raw_device,
                         &node_id,
                         &volume_id,
@@ -677,6 +528,11 @@ impl Node for NodeService {
                             // A missing header alone must not trigger a reformat.
                             // Verify the provisioner's marker and sparsity under the child lease.
                             let (_, account, container, blob) = super::parse_volume_id(&volume_id)?;
+                            anyhow::ensure!(
+                                req.volume_context.get("endpoint")
+                                    == Some(&super::account_endpoint(&config, &account)),
+                                "encrypted volume endpoint missing or differs from configured storage"
+                            );
                             let (backend, auth) = super::build_backend_concrete(
                                 &config,
                                 &account,
@@ -693,8 +549,9 @@ impl Node for NodeService {
                     device = mapper;
                     // Never infer permission to mkfs from a failed probe of
                     // an existing decrypted volume.
-                    if fresh {
+                    if mkfs_pending {
                         mount::mkfs(&device, &fs_type)?;
+                        encryption::finish_initialization(&raw_device, &device)?;
                         formatted = true;
                     }
                 } else if mount::has_filesystem(&device) {
@@ -720,12 +577,6 @@ impl Node for NodeService {
                 if fsck_mode != mount::FsckMode::Off && !formatted && !readonly {
                     mount::fsck(&device, &fs_type, fsck_mode)?;
                 }
-                if encrypted {
-                    // Do not publish an unlocked mapping we cannot recover and close.
-                    std::fs::create_dir_all(&target)?;
-                    persist(&device)?;
-                    persisted = true;
-                }
                 match &overlay_dirs {
                     // Ephemeral overlay: mount the immutable device read-only as
                     // the lower and stack a writable node-local upper at target.
@@ -738,42 +589,11 @@ impl Node for NodeService {
             })();
 
             if let Err(e) = outcome {
-                // Roll back the device on failure (and any partial overlay).
-                if let Some(dirs) = &overlay_dirs {
-                    let _ = mount::umount_overlay(&target, dirs);
+                if let Err(rollback) = volumes.teardown(&volume_id) {
+                    warn!(%rollback, "publish rollback pending; retained device and journal");
                 }
-                if let Err(close_err) = encryption::close(&device) {
-                    error!(%close_err, "failed to roll back encrypted mapping");
-                }
-                if persisted {
-                    mount::remove_volume_meta(&target);
-                }
-                mount::signal_pid(child.id(), libc::SIGINT);
-                let _ = child.wait();
                 return Err(e);
             }
-
-            // Persist a recovery record beside the target so a future plugin
-            // restart can re-adopt this device (see NodeService::recover).
-            if !persisted {
-                if let Err(e) = persist(&device) {
-                    warn!(
-                        error = %format!("{e:#}"),
-                        "failed to persist volume recovery metadata; \
-                         this volume will not be re-adoptable across a plugin restart"
-                    );
-                }
-            }
-            volumes.lock().unwrap().insert(
-                volume_id,
-                Published {
-                    child: Some(child),
-                    pid,
-                    device,
-                    target,
-                    overlay: overlay_dirs,
-                },
-            );
             Ok(())
         })
         .await
@@ -801,67 +621,13 @@ impl Node for NodeService {
             return Err(Status::invalid_argument("target path is required"));
         }
 
-        let volumes = self.volumes.clone();
+        let mut volumes = self.volumes.clone().lock_owned().await;
         let target = req.target_path.clone();
         let volume_id = req.volume_id.clone();
 
-        let result = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-            let published = volumes.lock().unwrap().remove(&volume_id);
-            let unmount = (|| -> anyhow::Result<()> {
-                if let Some(p) = &published {
-                    anyhow::ensure!(
-                        p.target == target,
-                        "unpublish target differs from live mount"
-                    );
-                    if let Some(dirs) = &p.overlay {
-                        mount::umount_overlay(&target, dirs)?;
-                    } else {
-                        mount::umount(&target)?;
-                    }
-                    encryption::close(&p.device)?;
-                } else {
-                    mount::umount(&target)?;
-                }
-                Ok(())
-            })();
-            if let Err(e) = unmount {
-                if let Some(p) = published {
-                    volumes.lock().unwrap().insert(volume_id, p);
-                }
-                return Err(e);
-            }
-            if let Some(p) = published {
-                info!(device = %p.device, pid = p.pid, "stopping ublk device");
-                mount::signal_pid(p.pid, libc::SIGINT);
-                match p.child {
-                    // Owned child: reap it directly.
-                    Some(mut child) => match child.wait() {
-                        Ok(status) if !status.success() => {
-                            warn!(%status, "ublk-azblob exited non-zero on shutdown");
-                        }
-                        Ok(_) => {}
-                        Err(e) => warn!(error = %e, "wait on ublk-azblob child failed"),
-                    },
-                    // Re-adopted child (spawned by a prior plugin instance): we
-                    // can't `wait()` on a process we don't own, so poll for exit.
-                    None => {
-                        if !mount::wait_pid_exit(p.pid, Duration::from_secs(30)) {
-                            warn!(
-                                pid = p.pid,
-                                "re-adopted device child did not exit after SIGINT"
-                            );
-                        }
-                    }
-                }
-            } else {
-                warn!(%volume_id, "no tracked device for volume on unpublish");
-            }
-            // Drop the recovery record; the volume is gone.
-            mount::remove_volume_meta(&target);
-            Ok(())
-        })
-        .await
-        .map_err(|e| Status::internal(format!("unpublish task panicked: {e}")))?;
+        let result = tokio::task::spawn_blocking(move || volumes.unpublish(&volume_id, &target))
+            .await
+            .map_err(|e| Status::internal(format!("unpublish task panicked: {e}")))?;
 
         result.map_err(|e| {
             error!(error = %format!("{e:#}"), "NodeUnpublishVolume failed");
@@ -926,11 +692,8 @@ impl Node for NodeService {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        cache_share_pages, child_blob_url, readopt_targets, split_opts, tuning_env, Published,
-    };
+    use super::{cache_share_pages, child_blob_url, split_opts, tuning_env};
     use crate::bloburl::parse_blob_url;
-    use crate::csi::mount;
     use std::collections::HashMap;
 
     #[test]
@@ -1082,61 +845,5 @@ mod tests {
         assert_eq!(r.account, "devstoreaccount1");
         assert_eq!(r.container, "ublk-azblob-volumes");
         assert_eq!(r.blob, "default/volumes/pvc-abc");
-    }
-
-    /// End-to-end re-adoption: emulate publishing an overlay volume (which writes
-    /// a metadata sidecar next to the target), then a node-plugin restart (a fresh
-    /// empty volume table), then recovery driven by the scanned target. The volume
-    /// must be re-adopted with no owned child, the correct device/target/overlay,
-    /// and the persisted pid (the fake device has no `/sys/block/*/pid`). This is
-    /// exactly the flow that previously leaked the overlay lower + child.
-    #[test]
-    fn recovery_readopts_overlay_volume_after_restart() {
-        let base = std::env::temp_dir().join(format!("ublk-recover-{}", std::process::id()));
-        let target = base.join("mount");
-        std::fs::create_dir_all(&target).unwrap();
-        let target_s = target.to_string_lossy().into_owned();
-
-        // As NodePublishVolume would persist for an overlay volume.
-        let meta = mount::VolumeMeta {
-            volume_id: "vol-xyz#c#b".into(),
-            device: "/dev/nbd-nonexistent".into(),
-            pid: 4242,
-            nbd: true,
-            overlay: Some(mount::overlay_dirs(&target_s, None, "vol-xyz#c#b")),
-        };
-        mount::write_volume_meta(&target_s, &meta).unwrap();
-
-        // Fresh plugin instance: empty table, then recover from the live target.
-        let mut volumes: HashMap<String, Published> = HashMap::new();
-        assert_eq!(readopt_targets(&mut volumes, vec![target_s.clone()]), 1);
-
-        let p = volumes.get("vol-xyz#c#b").expect("volume re-adopted");
-        assert!(p.child.is_none(), "re-adopted entry owns no Child");
-        assert_eq!(
-            p.pid, 4242,
-            "falls back to persisted pid when /sys/block absent"
-        );
-        assert_eq!(p.device, "/dev/nbd-nonexistent");
-        assert_eq!(p.target, target_s);
-        assert_eq!(
-            p.overlay.as_ref().unwrap().lower,
-            base.join(".ublk-overlay-lower").to_string_lossy()
-        );
-
-        // Idempotent: a second recovery pass adopts nothing new.
-        assert_eq!(readopt_targets(&mut volumes, vec![target_s.clone()]), 0);
-
-        // A live driver mount with no metadata sidecar is skipped (not adopted).
-        let bare = base.join("bare/mount");
-        std::fs::create_dir_all(&bare).unwrap();
-        let mut empty: HashMap<String, Published> = HashMap::new();
-        assert_eq!(
-            readopt_targets(&mut empty, vec![bare.to_string_lossy().into_owned()]),
-            0
-        );
-
-        mount::remove_volume_meta(&target_s);
-        let _ = std::fs::remove_dir_all(&base);
     }
 }

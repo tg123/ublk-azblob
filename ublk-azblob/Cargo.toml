@@ -20,6 +20,7 @@ path = "src/main.rs"
 azure_core = "1.0.0"
 azure_storage_blob = "1.0.0"
 azure_identity = "1.0.0"
+quick-xml = "0.39.4"
 
 # Async runtime
 tokio = { version = "1.52.3", features = ["full"] }
