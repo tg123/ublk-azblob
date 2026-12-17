@@ -1,0 +1,15 @@
+# Published alongside index.yaml at the root of the Helm repository.
+#
+# For Verified Publisher status, copy the repository ID from the Artifact Hub
+# control panel below and publish it with the next chart release. Artifact Hub
+# rechecks verification only when index.yaml changes, ignoring its generated
+# timestamp. Updating this file alone is not enough.
+# https://artifacthub.io/docs/topics/repositories/#verified-publisher
+repositoryID: ""
+
+# To claim an existing listing, include your Artifact Hub sign-in email in
+# owners, then select Claim Ownership in the control panel. No ID is required.
+# https://artifacthub.io/docs/topics/repositories/#ownership-claim
+owners:
+  - name: tg123
+    email: farmer1992@gmail.com
