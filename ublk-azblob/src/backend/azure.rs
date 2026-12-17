@@ -888,11 +888,25 @@ impl BlobBackend for AzurePageBlobBackend {
             }))
             .await
             .with_context(|| format!("get_properties for blob '{}'", self.blob_name))?;
-        Ok(props.etag()?.map(|e| e.to_string()))
+        Ok(Some(
+            props.etag()?.context("missing blob ETag")?.to_string(),
+        ))
     }
 }
 
 // ── Blob lease (cluster coordination "blob lock") ─────────────────────────────
+
+/// An ETag probe is metadata-only except when its lease condition failed.
+pub(super) fn lease_conflict(err: &anyhow::Error) -> bool {
+    matches!(
+        err.downcast_ref::<azure_core::Error>()
+            .and_then(|e| e.http_status()),
+        Some(
+            azure_core::http::StatusCode::Conflict
+                | azure_core::http::StatusCode::PreconditionFailed
+        )
+    )
+}
 
 /// Azure blob-lease implementation of [`BlobLock`].
 ///

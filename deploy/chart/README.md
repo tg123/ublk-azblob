@@ -280,6 +280,29 @@ only scratch directories whose recorded ownership it can verify. If ownership
 cannot be established, inspect the retained journal and scratch paths before
 manually cleaning up the old data.
 
+### Recovering an unconfirmed final flush
+
+If a writable device exits unsuccessfully, or a restarted node plugin cannot
+confirm its final flush, the node retains the volume's `.ublk-recovery/*.json`
+entry with `reconciliation_required: true`. Publish and unpublish fail on
+that node until an operator reconciles the data. A shutdown timeout alone
+remains retryable. The journal is node-local, **not a cluster-wide fence**.
+
+1. Stop the workload and prevent the volume from being mounted on any other
+   node. Check the node logs, confirm the original server has exited and the
+   mounts and mapper are gone, and stop the affected node plugin before
+   changing its journal.
+2. Preserve the journal and the entire original cache, including its private
+   `.lease` file. Fix the storage or connectivity failure. If another writer
+   has intervened, or data existed only in memory, reconcile against backups
+   before proceeding. Never force a stale cache over a newer blob.
+3. With other writers still excluded, move **only the affected flagged JSON**
+   to a private backup outside `.ublk-recovery`. Restart the plugin and
+   republish on the **original node** with the same cache and lease settings
+   to allow normal, guarded dirty-page recovery. If recovery is refused,
+   preserve the cache for manual reconciliation. Verify the data and a clean
+   unpublish before allowing migration or resuming the workload.
+
 ### Azure I/O Gateway
 
 Every Azure download (read) and upload (write / clear / copy) — on both the

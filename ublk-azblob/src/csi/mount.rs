@@ -8,9 +8,10 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, ToSocketAddrs};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context as _};
@@ -143,24 +144,52 @@ pub fn spawn_device(
     Ok(child)
 }
 
-/// EOF means the node plugin died before recording this process. Do not
-/// acquire a lease or create a device unless explicitly released.
-pub fn wait_for_journal(mut input: impl Read) -> anyhow::Result<()> {
+/// A restarted plugin can poll a pidfd but cannot reap the original child
+/// to get its exit status. Only a successful final flush earns this receipt.
+pub struct ShutdownReceipt(pub(super) PathBuf);
+
+impl ShutdownReceipt {
+    pub fn complete(self) -> anyhow::Result<()> {
+        let dir = self.0.parent().context("missing receipt directory")?;
+        let mut file = fs::File::create_new(&self.0)?;
+        file.write_all(b"flushed\n")?;
+        file.sync_all()?;
+        fs::File::open(dir)?.sync_all()?;
+        Ok(())
+    }
+
+    pub(super) fn confirmed(&self) -> anyhow::Result<bool> {
+        match fs::read(&self.0) {
+            Ok(bytes) => Ok(bytes == b"flushed\n"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+/// EOF before the full gate message means the node plugin died before
+/// releasing this process. Do not acquire a lease or create a device.
+pub fn wait_for_journal(mut input: impl Read) -> anyhow::Result<ShutdownReceipt> {
     let mut token = [0];
     input
         .read_exact(&mut token)
         .context("CSI startup gate closed")?;
     anyhow::ensure!(token == [1], "invalid CSI startup token");
-    Ok(())
+    let mut len = [0; 2];
+    input.read_exact(&mut len)?;
+    let mut path = vec![0; u16::from_be_bytes(len) as usize];
+    anyhow::ensure!(!path.is_empty(), "missing CSI shutdown receipt path");
+    input.read_exact(&mut path)?;
+    Ok(ShutdownReceipt(std::ffi::OsString::from_vec(path).into()))
 }
 
-pub fn release_device(child: &mut Child) -> anyhow::Result<()> {
-    child
-        .stdin
-        .take()
-        .context("missing CSI startup gate")?
-        .write_all(&[1])
-        .context("release CSI startup gate")
+pub(super) fn release_device(child: &mut Child, receipt: &ShutdownReceipt) -> anyhow::Result<()> {
+    let path = receipt.0.as_os_str().as_bytes();
+    let len = u16::try_from(path.len())?;
+    let mut gate = child.stdin.take().context("missing CSI startup gate")?;
+    gate.write_all(&[1])?;
+    gate.write_all(&len.to_be_bytes())?;
+    gate.write_all(path).context("release CSI startup gate")
 }
 
 /// Wait until a `/dev/ublkbN` node appears that was not in `before`, returning
@@ -1117,13 +1146,13 @@ pub fn stop_recovered(pid: u32, started: u64, timeout: Duration) -> anyhow::Resu
 
 /// A live child cannot have its PID reused until we reap it. Reap only
 /// after the pidfd reports exit, and retain the handle on timeout.
-pub fn stop_child(child: &mut Child, timeout: Duration) -> anyhow::Result<()> {
+pub fn stop_child(child: &mut Child, timeout: Duration) -> anyhow::Result<ExitStatus> {
     drop(child.stdin.take());
-    if child.try_wait()?.is_none() {
-        signal_and_wait(pidfd_open(child.id())?, child.id(), timeout)?;
-        anyhow::ensure!(child.try_wait()?.is_some(), "child has not exited");
+    if let Some(status) = child.try_wait()? {
+        return Ok(status);
     }
-    Ok(())
+    signal_and_wait(pidfd_open(child.id())?, child.id(), timeout)?;
+    child.try_wait()?.context("child has not exited")
 }
 
 fn signal_and_wait(fd: OwnedFd, pid: u32, timeout: Duration) -> anyhow::Result<()> {
@@ -1583,6 +1612,7 @@ mod tests {
     fn child_startup_rejects_parent_eof_and_invalid_token() {
         assert!(wait_for_journal(std::io::empty()).is_err());
         assert!(wait_for_journal(&[0][..]).is_err());
+        assert!(wait_for_journal(&[1, 0, 4, b'a'][..]).is_err());
     }
 
     #[test]

@@ -348,6 +348,9 @@ read-write mode. `FileCacheBackend` records the blob **ETag** (via the
 clean pages only when the live ETag still matches (proving no external change);
 on a mismatch the stale clean pages are dropped. Each flush checkpoints the
 authoritative ETag after all concurrent uploads settle, even on partial failure.
+If only the metadata checkpoint fails, the driver logs the failure and retries
+it on the next flush, even if there is no new data. Data and lease failures
+still fail the flush.
 If a crash interrupted that checkpoint, the driver can recover dirty pages
 by renewing the same expired lease. Azure permits this only if no write or
 other lease intervened. Keep the private `<name>.lease` file with its cache

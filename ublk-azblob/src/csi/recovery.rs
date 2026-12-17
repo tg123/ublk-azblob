@@ -2,13 +2,13 @@
 //! not the inventory of devices that need cleanup.
 
 use super::{encryption, mount};
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use futures::StreamExt;
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
-use std::process::Child;
+use std::process::{Child, ExitStatus};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
@@ -29,6 +29,10 @@ struct Published {
     overlay: Option<mount::OverlayDirs>,
     scratch: Option<Vec<mount::ScratchIdentity>>,
     tearing_down: bool,
+    // Unique per attach, so an earlier clean exit cannot authorize a retry.
+    receipt: Option<[u8; 16]>,
+    #[serde(default)]
+    reconciliation_required: bool,
 }
 
 fn mapper(volume: &str) -> String {
@@ -114,7 +118,11 @@ fn legacy_server(exe: &Path, cmd: &[u8]) -> bool {
 
 impl Published {
     fn live(&self, mounts: &[mount::MountEntry]) -> Result<bool> {
-        if self.tearing_down || self.device.is_empty() || !self.mounted(mounts)? {
+        if self.reconciliation_required
+            || self.tearing_down
+            || self.device.is_empty()
+            || !self.mounted(mounts)?
+        {
             return Ok(false);
         }
         if !mount::process_alive(self.pid, self.started)? {
@@ -152,9 +160,9 @@ impl Published {
         Ok(target.is_some() && backing.is_some())
     }
 
-    fn stop(&mut self, timeout: Duration) -> Result<()> {
+    fn stop(&mut self, timeout: Duration) -> Result<Option<ExitStatus>> {
         if let Some(child) = &mut self.child {
-            mount::stop_child(child, timeout)?;
+            return Ok(Some(mount::stop_child(child, timeout)?));
         } else if let Some(started) = self.started {
             mount::stop_recovered(self.pid, started, timeout)?;
         } else {
@@ -164,7 +172,38 @@ impl Published {
                 self.pid
             );
         }
-        Ok(())
+        Ok(None)
+    }
+
+    fn confirm_shutdown(&mut self, registry: &Registry, status: Option<ExitStatus>) -> Result<()> {
+        // Undiscovered devices were never activated. Snapshot devices,
+        // including overlay lowers, cannot have writable backend pages.
+        if self.device.is_empty()
+            || self.volume_id.starts_with(super::RO_VOLUME_ID_PREFIX)
+            || self.overlay.is_some()
+        {
+            return Ok(());
+        }
+        let failure = match status {
+            Some(status) if status.success() => return Ok(()),
+            Some(status) => format!("device child exited unsuccessfully ({status})"),
+            None => {
+                let Some(nonce) = self.receipt else {
+                    // Pre-protocol servers cannot write a receipt.
+                    return Ok(());
+                };
+                if registry.receipt(nonce).confirmed()? {
+                    return Ok(());
+                }
+                "no clean shutdown receipt for recovered device".into()
+            }
+        };
+        self.reconciliation_required = true;
+        self.tearing_down = true;
+        registry
+            .save(self)
+            .with_context(|| format!("{failure}; persist reconciliation state"))?;
+        bail!("{failure}; final flush unconfirmed, manual reconciliation required")
     }
 }
 
@@ -335,6 +374,8 @@ impl Registry {
                 overlay: meta.overlay,
                 scratch: None,
                 tearing_down: false,
+                receipt: None,
+                reconciliation_required: false,
             };
             self.save(&p)?;
             mount::remove_volume_meta(&p.target);
@@ -348,6 +389,13 @@ impl Registry {
             .join(format!("{}.json", encryption::instance(volume, "")))
     }
 
+    fn receipt(&self, nonce: [u8; 16]) -> mount::ShutdownReceipt {
+        mount::ShutdownReceipt(
+            self.root
+                .join(format!("{:032x}.flushed", u128::from_be_bytes(nonce))),
+        )
+    }
+
     fn save(&self, p: &Published) -> Result<()> {
         let file = tempfile::NamedTempFile::new_in(&self.root)?;
         serde_json::to_writer(file.as_file(), p)?;
@@ -359,13 +407,13 @@ impl Registry {
 
     fn forget(&self, id: &str) -> Result<()> {
         match fs::remove_file(self.path(id)) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            result => {
-                result?;
-                self.dir.sync_all()?;
-                Ok(())
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            result => result?,
         }
+        // A previous attempt may have unlinked the journal but failed to
+        // sync this directory. Retry the sync before retiring its receipt.
+        self.dir.sync_all()?;
+        Ok(())
     }
 }
 
@@ -388,6 +436,14 @@ impl Operation {
     }
 
     fn release_record(&mut self) {
+        // Remove the proof only after the journal removal is durable.
+        if let Some(nonce) = self.record.as_ref().and_then(|p| p.receipt) {
+            if let Err(e) = fs::remove_file(self.registry.receipt(nonce).0) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    warn!(volume_id = %self.id, error = %e, "could not remove shutdown receipt");
+                }
+            }
+        }
         *self.record = None;
         let mut slots = self.registry.volumes.lock().unwrap();
         slots.get_mut(&self.id).unwrap().upper = None;
@@ -460,6 +516,7 @@ impl Operation {
         discovery.clear();
         let (child, discover) = spawn()?;
         let pid = child.id();
+        let receipt = rand::random();
         let mut p = Published {
             child: Some(child),
             pid,
@@ -472,12 +529,14 @@ impl Operation {
             overlay,
             scratch: None,
             tearing_down: false,
+            receipt: Some(receipt),
+            reconciliation_required: false,
         };
         let result = (|| {
             p.started = Some(mount::start_time(pid)?);
             self.registry.save(&p)?;
             let child = p.child.as_mut().unwrap();
-            mount::release_device(child)?;
+            mount::release_device(child, &self.registry.receipt(receipt))?;
             let raw = discover(child)?;
             mount::drain_child_output(child);
             if encrypted {
@@ -499,11 +558,19 @@ impl Operation {
             // late-arriving device. Check for exit on the next discovery.
             if p.device.is_empty() {
                 discovery.push((p.pid, p.started));
+            } else {
+                // The rename may have succeeded before a failed directory
+                // sync. Record that activation was never attempted.
+                p.device.clear();
+                p.raw_device = None;
+                if let Err(e) = self.registry.save(p) {
+                    warn!(volume_id = %self.id, error = %e, "could not restore pre-activation journal");
+                }
             }
             drop(discovery);
             mount::drain_child_output(p.child.as_mut().unwrap());
             p.stop(self.registry.stop_timeout)
-                .and_then(|()| self.forget())
+                .and_then(|_| self.forget())
                 .with_context(|| format!("attach failed: {cause:#}; cleanup pending"))?;
         }
         result
@@ -544,7 +611,12 @@ impl Operation {
     fn teardown_with(&mut self, close: impl FnOnce(&str, &str, &str) -> Result<()>) -> Result<()> {
         let id = &self.id;
         let p = self.record.as_mut().unwrap();
+        ensure!(
+            !p.reconciliation_required,
+            "final flush unconfirmed, manual reconciliation required"
+        );
         if p.boot_id != self.registry.boot_id {
+            p.confirm_shutdown(&self.registry, None)?;
             // Only persistent scratch can survive reboot. PID, mount and
             // mapper names may already belong to entirely different users.
             if let Some(dirs) = &p.overlay {
@@ -582,7 +654,8 @@ impl Operation {
             }
         }
         info!(volume_id = id, pid = p.pid, "stopping device");
-        p.stop(self.registry.stop_timeout)?;
+        let status = p.stop(self.registry.stop_timeout)?;
+        p.confirm_shutdown(&self.registry, status)?;
         self.forget()
     }
 }
@@ -639,15 +712,21 @@ mod tests {
                 .stdout(Stdio::piped())
                 .spawn()?;
             Ok((child, |child: &mut Child| {
-                mount::wait_for_journal(child.stdout.take().unwrap())?;
+                let receipt = mount::wait_for_journal(child.stdout.take().unwrap())?;
                 let p: Published = serde_json::from_reader(File::open(registry.path("vol"))?)?;
                 assert_eq!(p.pid, child.id());
                 assert!(p.started.is_some());
                 assert!(p.device.is_empty());
+                assert_eq!(receipt.0, registry.receipt(p.receipt.unwrap()).0);
+                assert!(child.wait()?.success());
+                receipt.complete()?;
                 Ok("/dev/nbd9".into())
             }))
         })?;
+        let receipt = registry.receipt(volume.record.as_ref().unwrap().receipt.unwrap());
+        assert!(receipt.confirmed()?);
         volume.teardown()?;
+        assert!(!receipt.confirmed()?);
         Ok(())
     }
 
@@ -709,14 +788,106 @@ mod tests {
     }
 
     fn attach_sleep(volume: &mut Operation) -> Result<()> {
+        attach_with_exit(volume, 0)
+    }
+
+    fn attach_with_exit(volume: &mut Operation, code: u8) -> Result<()> {
         volume.prepare(true)?;
         volume.attach(None, true, || {
-            let child = Command::new("sleep")
-                .arg("60")
+            let child = Command::new("sh")
+                .arg("-c")
+                .arg(format!(
+                    "trap 'exit {code}' INT; cat; for i in $(seq 1 600); do sleep 0.1; done"
+                ))
                 .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
                 .spawn()?;
-            Ok((child, |_: &mut Child| Ok("/dev/nbd9".into())))
+            Ok((child, |child: &mut Child| {
+                // Reading the echoed gate also confirms the trap is installed.
+                mount::wait_for_journal(child.stdout.take().unwrap())?;
+                Ok("/dev/nbd9".into())
+            }))
         })?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unsuccessful_exit_before_discovery_allows_setup_retry() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let registry = Registry::recover(root.path())?;
+        let mut volume = registry.lock("vol", "/new").await;
+        volume.prepare(false)?;
+        let error = volume
+            .attach(None, false, || {
+                let child = Command::new("sh")
+                    .args(["-c", "cat; exit 23"])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .spawn()?;
+                Ok((child, |child: &mut Child| {
+                    mount::wait_for_journal(child.stdout.take().unwrap())?;
+                    assert_eq!(child.wait()?.code(), Some(23));
+                    bail!("startup failed")
+                }))
+            })
+            .unwrap_err();
+        assert_eq!(error.to_string(), "startup failed");
+        assert!(!registry.path("vol").exists());
+        attach_sleep(&mut volume)?;
+        volume.teardown_with(|_, _, _| Ok(()))?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_shutdown_remains_blocked_on_retry_and_restart() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let registry = Registry::recover(root.path())?;
+        let mut volume = registry.lock("vol", "/new").await;
+        attach_with_exit(&mut volume, 23)?;
+        let err = volume.teardown_with(|_, _, _| Ok(())).unwrap_err();
+        assert!(err.to_string().contains("23"));
+        let failed: Published = serde_json::from_reader(File::open(registry.path("vol"))?)?;
+        assert!(failed.reconciliation_required);
+        assert!(volume.unpublish().is_err());
+        assert!(volume.prepare(false).is_err());
+        drop(volume);
+        registry.lock("vol", "/old").await.unpublish()?;
+        assert!(registry.path("vol").is_file());
+        drop(registry);
+
+        let recovered = Registry::recover(root.path())?;
+        let mut retry = recovered.lock("vol", "/new").await;
+        assert!(retry.unpublish().is_err());
+        assert!(retry.prepare(false).is_err());
+        assert!(recovered.path("vol").exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_activated_writable_protocol_children_require_a_recovered_receipt() -> Result<()> {
+        for (id, legacy, blocked) in [
+            ("vol", false, true),
+            ("vol", true, false),
+            ("ro:acct/container/image", false, false),
+        ] {
+            let root = tempfile::tempdir()?;
+            let registry = Registry::recover(root.path())?;
+            let mut volume = registry.lock(id, "/new").await;
+            attach_sleep(&mut volume)?;
+            let p = volume.record.as_mut().unwrap();
+            let mut child = p.child.take().unwrap();
+            if legacy {
+                p.receipt = None;
+                registry.save(p)?;
+            }
+            drop(volume);
+            drop(registry);
+            let recovered = Registry::recover(root.path())?;
+            let mut retry = recovered.lock(id, "/new").await;
+            assert_eq!(retry.unpublish().is_err(), blocked);
+            assert_eq!(recovered.path(id).is_file(), blocked);
+            assert!(child.try_wait()?.unwrap().success());
+        }
         Ok(())
     }
 
@@ -790,6 +961,7 @@ mod tests {
         p.started = Some(p.started.unwrap() + 1);
         assert!(!p.live(&mounts)?);
         p.started = None;
+        p.receipt = None;
         assert!(p.live(&mounts).is_err());
         assert!(volume.teardown_with(|_, _, _| Ok(())).is_err());
         assert!(registry.path("vol").exists());
@@ -904,6 +1076,10 @@ mod tests {
                 let p = volume.record.as_mut().unwrap();
                 p.device.clear();
                 registry.save(p)?;
+            } else {
+                registry
+                    .receipt(volume.record.as_ref().unwrap().receipt.unwrap())
+                    .complete()?;
             }
             drop(volume);
             drop(registry);
@@ -919,7 +1095,7 @@ mod tests {
             drop(unrelated);
             assert!(retry.await.record.is_none());
             assert!(!recovered.path("vol").exists());
-            assert!(child.try_wait()?.is_some());
+            assert!(child.try_wait()?.unwrap().success());
         }
         Ok(())
     }
