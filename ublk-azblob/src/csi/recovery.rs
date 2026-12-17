@@ -160,6 +160,22 @@ impl Published {
         Ok(target.is_some() && backing.is_some())
     }
 
+    // Replacement is not an unpublish request. Leave even a partial overlay,
+    // bind mount or reused target alone until the kubelet requests teardown.
+    fn in_use(&self, mounts: &[mount::MountEntry]) -> bool {
+        let canonical = fs::canonicalize(&self.device).ok();
+        mounts.iter().any(|m| {
+            m.mountpoint == self.target
+                || self
+                    .overlay
+                    .as_ref()
+                    .is_some_and(|dirs| m.mountpoint == dirs.lower)
+                || m.source == self.device
+                || self.raw_device.as_ref() == Some(&m.source)
+                || canonical.as_deref() == Some(Path::new(&m.source))
+        })
+    }
+
     fn stop(&mut self, timeout: Duration) -> Result<Option<ExitStatus>> {
         if let Some(child) = &mut self.child {
             return Ok(Some(mount::stop_child(child, timeout)?));
@@ -192,10 +208,19 @@ impl Published {
                     // Pre-protocol servers cannot write a receipt.
                     return Ok(());
                 };
-                if registry.receipt(nonce).confirmed()? {
-                    return Ok(());
+                match registry.receipt(nonce).outcome()? {
+                    mount::ShutdownOutcome::Flushed => return Ok(()),
+                    mount::ShutdownOutcome::Failed => {
+                        "recovered device reported a failed shutdown".into()
+                    }
+                    mount::ShutdownOutcome::Interrupted => {
+                        // A crash or reboot can interrupt receipt creation.
+                        // Only the cache backend, under the blob lease, can
+                        // determine whether dirty pages need replay.
+                        warn!(volume_id = %self.volume_id, "shutdown interrupted; local cache recovery deferred to next publish");
+                        return Ok(());
+                    }
                 }
-                "no clean shutdown receipt for recovered device".into()
             }
         };
         self.reconciliation_required = true;
@@ -225,6 +250,16 @@ pub(super) struct Registry {
     root: PathBuf,
     dir: File,
     boot_id: String,
+}
+
+impl Drop for Registry {
+    fn drop(&mut self) {
+        // flock belongs to the open file description. A concurrent fork can
+        // keep it alive until exec, even though the descriptor is CLOEXEC.
+        if let Err(error) = self.dir.unlock() {
+            warn!(%error, "failed to unlock node recovery directory");
+        }
+    }
 }
 
 pub(super) struct Operation {
@@ -268,6 +303,31 @@ impl Registry {
             target: target.to_owned(),
             record,
         }
+    }
+
+    /// Called after the gRPC listener drains. Acquire the per-volume guard
+    /// before checking mounts, including for cancelled but still running RPCs.
+    pub async fn shutdown(self: &Arc<Self>) {
+        let ids: Vec<_> = self.volumes.lock().unwrap().keys().cloned().collect();
+        futures::stream::iter(ids).for_each_concurrent(8, |id| async move {
+            let mut op = self.lock(&id, "").await;
+            let result = tokio::task::spawn_blocking(move || {
+                let Some(p) = op.record.as_ref() else { return Ok(()) };
+                if p.boot_id != op.registry.boot_id || p.reconciliation_required {
+                    return Ok(());
+                }
+                if p.started.is_none() || p.in_use(&mount::mounts()?) {
+                    info!(volume_id = %op.id, "leaving mounted or unverified device for replacement plugin");
+                    return Ok(());
+                }
+                op.teardown()
+            }).await;
+            match result {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => warn!(volume_id = %id, error = %e, "device shutdown pending"),
+                Err(e) => warn!(volume_id = %id, error = %e, "device shutdown task failed"),
+            }
+        }).await;
     }
 
     // Startup runs before the node starts accepting requests.
@@ -665,6 +725,44 @@ mod tests {
     use super::*;
     use std::process::{Command, Stdio};
 
+    // Restart tests detach the child from its original registry. Reap it
+    // even if a later recovery step fails before the exit assertions.
+    struct DetachedChild(Child);
+
+    impl Drop for DetachedChild {
+        fn drop(&mut self) {
+            if matches!(self.0.try_wait(), Ok(None)) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn recovery_lock_follows_registry_not_inherited_descriptor() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let registry = Registry::recover(root.path())?;
+        let inherited = registry.dir.try_clone()?;
+        let operation = registry.lock("vol", "/target").await;
+        drop(registry);
+        let assert_locked = || {
+            let err = Registry::recover(root.path())
+                .err()
+                .expect("second registry opened");
+            assert!(matches!(
+                err.downcast_ref::<fs::TryLockError>(),
+                Some(fs::TryLockError::WouldBlock)
+            ));
+        };
+        assert_locked();
+        drop(operation);
+        let replacement = Registry::recover(root.path())?;
+        drop(inherited);
+        assert_locked();
+        drop(replacement);
+        Ok(())
+    }
+
     #[test]
     fn legacy_server_accepts_only_expected_binary_and_run_command() {
         let exe = Path::new("/bin/ublk-azblob (deleted)");
@@ -724,9 +822,9 @@ mod tests {
             }))
         })?;
         let receipt = registry.receipt(volume.record.as_ref().unwrap().receipt.unwrap());
-        assert!(receipt.confirmed()?);
+        assert_eq!(receipt.outcome()?, mount::ShutdownOutcome::Flushed);
         volume.teardown()?;
-        assert!(!receipt.confirmed()?);
+        assert_eq!(receipt.outcome()?, mount::ShutdownOutcome::Interrupted);
         Ok(())
     }
 
@@ -864,21 +962,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_activated_writable_protocol_children_require_a_recovered_receipt() -> Result<()> {
-        for (id, legacy, blocked) in [
-            ("vol", false, true),
-            ("vol", true, false),
-            ("ro:acct/container/image", false, false),
+    async fn recovered_server_distinguishes_interruption_from_reported_failure() -> Result<()> {
+        for (id, legacy, failed, blocked) in [
+            ("vol", false, true, true),
+            ("vol", false, false, false),
+            ("vol", true, false, false),
+            ("ro:acct/container/image", false, true, false),
         ] {
             let root = tempfile::tempdir()?;
             let registry = Registry::recover(root.path())?;
             let mut volume = registry.lock(id, "/new").await;
             attach_sleep(&mut volume)?;
             let p = volume.record.as_mut().unwrap();
-            let mut child = p.child.take().unwrap();
+            let mut child = DetachedChild(p.child.take().unwrap());
             if legacy {
                 p.receipt = None;
                 registry.save(p)?;
+            } else if failed {
+                registry.receipt(p.receipt.unwrap()).failed()?;
             }
             drop(volume);
             drop(registry);
@@ -886,8 +987,65 @@ mod tests {
             let mut retry = recovered.lock(id, "/new").await;
             assert_eq!(retry.unpublish().is_err(), blocked);
             assert_eq!(recovered.path(id).is_file(), blocked);
-            assert!(child.try_wait()?.unwrap().success());
+            assert!(child.0.try_wait()?.unwrap().success());
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reboot_allows_local_republish_unless_child_reported_failure() -> Result<()> {
+        for failed in [false, true] {
+            let root = tempfile::tempdir()?;
+            let registry = Registry::recover(root.path())?;
+            let mut volume = registry.lock("vol", "/old").await;
+            attach_sleep(&mut volume)?;
+            let p = volume.record.as_mut().unwrap();
+            let mut child = DetachedChild(p.child.take().unwrap());
+            child.0.kill()?;
+            child.0.wait()?;
+            p.boot_id = "previous".into();
+            if failed {
+                registry.receipt(p.receipt.unwrap()).failed()?;
+            }
+            registry.save(p)?;
+            drop(volume);
+            drop(registry);
+
+            let recovered = Registry::recover(root.path())?;
+            let mut retry = recovered.lock("vol", "/new").await;
+            if failed {
+                assert!(retry.prepare(true).is_err());
+                assert!(retry.record.as_ref().unwrap().reconciliation_required);
+            } else {
+                attach_sleep(&mut retry)?;
+                retry.teardown_with(|_, _, _| Ok(()))?;
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn replacement_stops_idle_servers_and_recognizes_active_mounts() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let registry = Registry::recover(root.path())?;
+        let mut volume = registry.lock("vol", "/target").await;
+        attach_sleep(&mut volume)?;
+        let p = volume.record.as_ref().unwrap();
+        let mut entry = mount::MountEntry {
+            mountpoint: "/other".into(),
+            source: p.device.clone(),
+            fstype: "ext4".into(),
+            super_opts: String::new(),
+        };
+        assert!(p.in_use(std::slice::from_ref(&entry)));
+        entry.source = "/dev/other".into();
+        entry.mountpoint = p.target.clone();
+        assert!(p.in_use(&[entry]));
+        assert!(!p.in_use(&[]));
+        drop(volume);
+        registry.shutdown().await;
+        assert!(!registry.path("vol").exists());
+        assert!(registry.lock("vol", "/target").await.record.is_none());
         Ok(())
     }
 
@@ -956,7 +1114,7 @@ mod tests {
             super_opts: String::new(),
         }];
         assert!(p.live(&mounts)?);
-        let mut child = p.child.take().unwrap();
+        let mut child = DetachedChild(p.child.take().unwrap());
         assert!(p.live(&mounts)?);
         p.started = Some(p.started.unwrap() + 1);
         assert!(!p.live(&mounts)?);
@@ -965,9 +1123,9 @@ mod tests {
         assert!(p.live(&mounts).is_err());
         assert!(volume.teardown_with(|_, _, _| Ok(())).is_err());
         assert!(registry.path("vol").exists());
-        assert!(child.try_wait()?.is_none());
-        child.kill()?;
-        child.wait()?;
+        assert!(child.0.try_wait()?.is_none());
+        child.0.kill()?;
+        child.0.wait()?;
         volume.teardown_with(|_, _, _| Ok(()))?;
         assert!(!registry.path("vol").exists());
         Ok(())
@@ -987,7 +1145,7 @@ mod tests {
         let mut volume = registry.lock("vol", &target).await;
         attach_sleep(&mut volume)?;
         let p = volume.record.as_mut().unwrap();
-        let mut child = p.child.take().unwrap();
+        let mut child = DetachedChild(p.child.take().unwrap());
         p.boot_id = "previous".into();
         p.overlay = Some(dirs.clone());
         registry.save(p)?;
@@ -1033,9 +1191,9 @@ mod tests {
         assert!(retained.is_file());
         assert_eq!(fs::read(&data)?, b"new owner");
         assert!(Path::new(&dirs.lower).is_dir());
-        assert!(child.try_wait()?.is_none());
-        child.kill()?;
-        child.wait()?;
+        assert!(child.0.try_wait()?.is_none());
+        child.0.kill()?;
+        child.0.wait()?;
         Ok(())
     }
 
@@ -1068,7 +1226,7 @@ mod tests {
             let registry = Registry::recover(root.path())?;
             let mut volume = registry.lock("vol", "/not-mounted").await;
             attach_sleep(&mut volume)?;
-            let mut child = volume.record.as_mut().unwrap().child.take().unwrap();
+            let mut child = DetachedChild(volume.record.as_mut().unwrap().child.take().unwrap());
             if tearing_down {
                 let _ = volume.teardown_with(|_, _, _| anyhow::bail!("busy"));
             }
@@ -1095,7 +1253,7 @@ mod tests {
             drop(unrelated);
             assert!(retry.await.record.is_none());
             assert!(!recovered.path("vol").exists());
-            assert!(child.try_wait()?.unwrap().success());
+            assert!(child.0.try_wait()?.unwrap().success());
         }
         Ok(())
     }

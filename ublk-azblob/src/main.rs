@@ -922,6 +922,12 @@ async fn main() -> anyhow::Result<()> {
                 }
             }.await;
 
+            #[cfg(feature = "csi")]
+            if let (Err(_), Some(receipt)) = (&result, &shutdown_receipt) {
+                if let Err(error) = receipt.failed() {
+                    warn!(%error, "could not record failed CSI device shutdown");
+                }
+            }
             if result.is_err() && writer.is_some() {
                 // If a resumed cache could not even be opened, we cannot
                 // rule out interrupted uploads from its previous session.

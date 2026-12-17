@@ -104,6 +104,15 @@ pub struct CacheWriter {
     duration: u64,
 }
 
+impl Drop for CacheWriter {
+    fn drop(&mut self) {
+        // A fork between close and exec must not block immediate recovery.
+        if let Err(error) = self.file.unlock() {
+            warn!(%error, "failed to unlock cache writer");
+        }
+    }
+}
+
 impl CacheWriter {
     pub fn lock(dir: &Path, name: &str, duration: u64) -> anyhow::Result<Self> {
         std::fs::create_dir_all(dir)?;
@@ -3254,6 +3263,7 @@ mod tests {
     async fn interrupted_upload_replays_only_after_lease_continuity() -> anyhow::Result<()> {
         let dir = tmp_dir("interrupted-flush");
         let owner = CacheWriter::lock(&dir, "test", 60)?;
+        let inherited = owner.file.try_clone()?;
         assert!(CacheWriter::lock(&dir, "test", 60).is_err());
         let lease = azure_core::Uuid::new_v4().to_string();
         owner.checkpoint(&lease)?;
@@ -3265,6 +3275,8 @@ mod tests {
         drop(cache);
         drop(owner);
         let owner = CacheWriter::lock(&dir, "test", 60)?;
+        drop(inherited);
+        assert!(CacheWriter::lock(&dir, "test", 60).is_err());
         assert!(try_open_validated(inner.clone(), &dir, 512, 1024)
             .await
             .is_err());

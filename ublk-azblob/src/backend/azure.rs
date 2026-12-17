@@ -15,7 +15,7 @@ use azure_storage_blob::{
     models::{
         BlobClientAcquireLeaseResultHeaders, BlobClientDownloadOptions,
         BlobClientGetPropertiesOptions, BlobClientGetPropertiesResultHeaders, HttpRange,
-        LeaseState, PageBlobClientClearPagesOptions, PageBlobClientCreateOptions,
+        PageBlobClientClearPagesOptions, PageBlobClientCreateOptions,
         PageBlobClientUploadPagesFromUrlOptions, PageBlobClientUploadPagesOptions,
     },
     BlobClient, BlobContainerClient,
@@ -964,43 +964,29 @@ impl BlobLock for AzureBlobLock {
         // Azure permits renewal of an expired lease only if no other lease
         // or modification intervened. Never join a live writer's lease.
         if let Some(previous) = &self.previous {
-            let state = blob_client
-                .get_properties(None)
-                .await
-                .and_then(|p| p.lease_state())
-                .map_err(|e| LockError::Other(e.into()))?;
-            if state == Some(LeaseState::Leased) {
-                let check = BlobClientGetPropertiesOptions {
-                    lease_id: Some(previous.clone()),
-                    ..Default::default()
-                };
-                match blob_client.get_properties(Some(check)).await {
-                    // Do not let the coordinator break our recoverable lease
-                    // when the same node restarts before its expiry.
-                    Ok(_) => {
-                        return Err(LockError::Other(anyhow::anyhow!(
-                            "previous cache writer lease is still active; retry after expiry"
-                        )))
-                    }
-                    Err(e)
-                        if e.http_status()
-                            == Some(azure_core::http::StatusCode::PreconditionFailed) => {}
-                    Err(e) => return Err(LockError::Other(e.into())),
+            let check = BlobClientGetPropertiesOptions {
+                lease_id: Some(previous.clone()),
+                ..Default::default()
+            };
+            match blob_client.get_properties(Some(check)).await {
+                Ok(_) => {
+                    return Err(LockError::Other(anyhow::anyhow!(
+                        "previous cache writer lease is still active; retry after expiry"
+                    )))
                 }
+                Err(e)
+                    if e.http_status()
+                        == Some(azure_core::http::StatusCode::PreconditionFailed) => {}
+                Err(e) => return Err(LockError::Other(e.into())),
             }
-            if state == Some(LeaseState::Expired) {
-                match blob_client.renew_lease(previous.clone(), None).await {
-                    Ok(_) => return Ok(previous.clone()),
-                    Err(e)
-                        if matches!(
-                            e.http_status(),
-                            Some(
-                                azure_core::http::StatusCode::Conflict
-                                    | azure_core::http::StatusCode::PreconditionFailed
-                            )
-                        ) => {}
-                    Err(e) => return Err(LockError::Other(e.into())),
-                }
+            // The lease may have just expired. Try renewal before acquiring
+            // a fresh ID; a separate lease-state observation could be stale.
+            match blob_client.renew_lease(previous.clone(), None).await {
+                Ok(_) => return Ok(previous.clone()),
+                Err(e) => match Self::classify(e, "resume cache writer lease") {
+                    LockError::Held => {}
+                    other => return Err(other),
+                },
             }
         }
         trace!(duration_secs, "acquiring blob lease");

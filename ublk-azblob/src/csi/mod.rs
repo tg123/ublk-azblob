@@ -189,6 +189,7 @@ pub async fn run_csi(
 ) -> anyhow::Result<()> {
     let identity = identity::IdentityService::new(role);
     let mut builder = Server::builder().add_service(IdentityServer::new(identity));
+    let mut volumes = None;
 
     if matches!(role, Role::Controller | Role::All) {
         info!("enabling CSI controller service");
@@ -205,19 +206,34 @@ pub async fn run_csi(
             .unwrap_or_else(|| Path::new("/var/lib/ublk-azblob"))
             .join(".ublk-recovery");
         let node = node::NodeService::new(node_id, config, &state)?;
+        volumes = Some(node.volumes.clone());
         builder = builder.add_service(NodeServer::new(node));
     }
 
     info!(endpoint, ?role, "CSI driver listening");
-    serve(builder, endpoint).await
+    serve(builder, endpoint).await?;
+    if let Some(volumes) = volumes {
+        volumes.shutdown().await;
+    }
+    Ok(())
+}
+
+fn shutdown_signal() -> std::io::Result<impl std::future::Future<Output = ()>> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    Ok(async move {
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = interrupt.recv() => {}
+        }
+        info!("shutdown signal received, stopping CSI server");
+    })
 }
 
 /// Bind the configured transport and serve until shutdown.
 async fn serve(router: tonic::transport::server::Router, endpoint: &str) -> anyhow::Result<()> {
-    let shutdown = async {
-        let _ = tokio::signal::ctrl_c().await;
-        info!("shutdown signal received, stopping CSI server");
-    };
+    let shutdown = shutdown_signal().context("register CSI shutdown signals")?;
 
     if let Some(path) = endpoint.strip_prefix("unix://") {
         // A stale socket from a previous run would make bind() fail.
@@ -656,6 +672,32 @@ pub use crate::bloburl::{parse_blob_url, TemplateBlobRef};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn sigterm_stops_csi_listener() -> anyhow::Result<()> {
+        // Deliver the real process signal only in an isolated test process.
+        const CHILD: &str = "UBLK_TEST_CSI_SIGTERM_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", "csi::tests::sigterm_stops_csi_listener"])
+                .env(CHILD, "1")
+                .output()?;
+            assert!(
+                result.status.success()
+                    && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+                "{result:?}"
+            );
+            return Ok(());
+        }
+        let identity = identity::IdentityService::new(Role::Controller);
+        let router = Server::builder().add_service(IdentityServer::new(identity));
+        let mut server = Box::pin(serve(router, "tcp://127.0.0.1:0"));
+        assert!(futures::poll!(&mut server).is_pending());
+        // SAFETY: the first server poll registered SIGTERM in this subprocess.
+        assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+        tokio::time::timeout(std::time::Duration::from_secs(5), server).await??;
+        Ok(())
+    }
 
     #[test]
     fn volume_id_roundtrip() {

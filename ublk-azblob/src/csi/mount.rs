@@ -145,23 +145,41 @@ pub fn spawn_device(
 }
 
 /// A restarted plugin can poll a pidfd but cannot reap the original child
-/// to get its exit status. Only a successful final flush earns this receipt.
+/// to get its exit status. Absence of a result is not evidence of failure.
 pub struct ShutdownReceipt(pub(super) PathBuf);
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ShutdownOutcome {
+    Flushed,
+    Failed,
+    Interrupted,
+}
 
 impl ShutdownReceipt {
     pub fn complete(self) -> anyhow::Result<()> {
+        self.record(b"flushed\n")
+    }
+
+    pub fn failed(&self) -> anyhow::Result<()> {
+        self.record(b"failed\n")
+    }
+
+    fn record(&self, outcome: &[u8]) -> anyhow::Result<()> {
         let dir = self.0.parent().context("missing receipt directory")?;
-        let mut file = fs::File::create_new(&self.0)?;
-        file.write_all(b"flushed\n")?;
-        file.sync_all()?;
+        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        file.write_all(outcome)?;
+        file.as_file().sync_all()?;
+        file.persist_noclobber(&self.0)?;
         fs::File::open(dir)?.sync_all()?;
         Ok(())
     }
 
-    pub(super) fn confirmed(&self) -> anyhow::Result<bool> {
+    pub(super) fn outcome(&self) -> anyhow::Result<ShutdownOutcome> {
         match fs::read(&self.0) {
-            Ok(bytes) => Ok(bytes == b"flushed\n"),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Ok(bytes) if bytes == b"flushed\n" => Ok(ShutdownOutcome::Flushed),
+            Ok(bytes) if bytes == b"failed\n" => Ok(ShutdownOutcome::Failed),
+            Ok(_) => bail!("invalid CSI device shutdown receipt"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(ShutdownOutcome::Interrupted),
             Err(e) => Err(e.into()),
         }
     }

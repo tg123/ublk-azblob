@@ -239,8 +239,11 @@ Direct deployments use `UBLK_KEY_BROKER`, `UBLK_TPM_AK`, optional
 Encrypted mounts require active **AMD SME** (kernel boot record visible via
 `dmesg`) or **Intel TME** (locked and enabled without bypass, readable via
 `/dev/cpu/0/msr` with the `msr` module). Configure firmware and the host OS
-beforehand. An unavailable or expired boot record, denied register read or
-unsupported platform fails closed. Set `node.encryption.requireMemoryEncryption`
+beforehand. After the first successful SME check, the node caches that result
+for this Linux boot in the private journal directory. Log rotation and plugin
+restarts do not invalidate it. Missing evidence on first use after a reboot,
+a denied register read or an unsupported platform fails closed.
+Set `node.encryption.requireMemoryEncryption`
 to `false` to skip only this local check, not TPM approval or HSM wrapping.
 This is not remote attestation of memory encryption. Neither technology
 protects plaintext from a privileged live OS memory dump.
@@ -280,10 +283,22 @@ only scratch directories whose recorded ownership it can verify. If ownership
 cannot be established, inspect the retained journal and scratch paths before
 manually cleaning up the old data.
 
-### Recovering an unconfirmed final flush
+On SIGTERM or SIGINT the plugin drains CSI calls and stops verified, idle
+device servers. It leaves mounted devices alone. Drain workloads before
+replacing the plugin: the container runtime can still kill child processes
+at the end of the termination grace period.
 
-If a writable device exits unsuccessfully, or a restarted node plugin cannot
-confirm its final flush, the node retains the volume's `.ublk-recovery/*.json`
+### Recovering an interrupted or failed final flush
+
+A missing shutdown receipt after a crash or reboot is **not proof of a failed
+flush**. Republish on the original node with the same cache and lease settings.
+Before exposing the device, the normal file-cache startup path checks for
+dirty pages and permits replay only under the blob lease with a matching
+ETag or verified writer continuity. A different node cannot recover local
+pages. Writes that existed only in memory cannot be replayed.
+
+If a writable device exits unsuccessfully or reports a failed shutdown,
+the node retains the volume's `.ublk-recovery/*.json`
 entry with `reconciliation_required: true`. Publish and unpublish fail on
 that node until an operator reconciles the data. A shutdown timeout alone
 remains retryable. The journal is node-local, **not a cluster-wide fence**.

@@ -12,6 +12,7 @@ use std::{
     fs::File,
     io::{Read, Write},
     os::unix::fs::FileExt,
+    path::Path,
     process::{Command, Stdio},
 };
 
@@ -122,7 +123,26 @@ fn tme_active(msr: u64) -> bool {
     msr & 3 == 3 && msr & (1 << 31) == 0
 }
 
-pub fn check_memory() -> Result<()> {
+fn check_sme(state: &Path, boot: &str, probe: impl FnOnce() -> Result<bool>) -> Result<()> {
+    // The Linux SME mask is fixed at boot. Keep positive evidence alongside
+    // the private node journal, including across node-plugin replacements.
+    let marker = state.join("amd-sme.boot");
+    let boot = azure_core::Uuid::parse_str(boot.trim()).context("invalid Linux boot ID")?;
+    match std::fs::read(&marker) {
+        Ok(id) if id == boot.as_bytes() => return Ok(()),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    ensure!(probe()?, "no active AMD SME kernel boot record");
+    let mut temp = tempfile::NamedTempFile::new_in(state)?;
+    temp.write_all(boot.as_bytes())?;
+    temp.as_file().sync_all()?;
+    temp.persist(marker)?;
+    Ok(())
+}
+
+pub fn check_memory(state: &Path) -> Result<()> {
     match std::env::var("UBLK_REQUIRE_MEMORY_ENCRYPTION") {
         Ok(v) if v == "false" => return Ok(()),
         Ok(v) if v == "true" => (),
@@ -136,13 +156,13 @@ pub fn check_memory() -> Result<()> {
     });
     match vendor {
         Some("AuthenticAMD") => {
-            let log = Command::new("dmesg")
-                .args(["--kernel", "--notime", "--nopager"])
-                .output()?;
-            ensure!(
-                log.status.success() && sme_active(&String::from_utf8_lossy(&log.stdout)),
-                "no active AMD SME kernel boot record"
-            );
+            let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
+            check_sme(state, &boot, || {
+                let log = Command::new("dmesg")
+                    .args(["--kernel", "--notime", "--nopager"])
+                    .output()?;
+                Ok(log.status.success() && sme_active(&String::from_utf8_lossy(&log.stdout)))
+            })?;
         }
         Some("GenuineIntel") => {
             let mut msr = [0; 8];
@@ -424,6 +444,19 @@ pub fn close(device: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sme_verification_survives_log_rotation_but_not_reboot() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let boot = azure_core::Uuid::new_v4().to_string();
+        assert!(check_sme(state.path(), &boot, || Ok(false)).is_err());
+        check_sme(state.path(), &boot, || Ok(true))?;
+        check_sme(state.path(), &boot, || panic!("rotated boot log"))?;
+        let next = azure_core::Uuid::new_v4().to_string();
+        assert!(check_sme(state.path(), &next, || Ok(false)).is_err());
+        check_sme(state.path(), &next, || Ok(true))?;
+        Ok(())
+    }
 
     #[test]
     fn memory_support_is_not_activation() {

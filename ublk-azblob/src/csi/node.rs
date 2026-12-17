@@ -73,7 +73,8 @@ fn cache_share_pages(ctx: &HashMap<String, String>, inherited: Option<&str>) -> 
 pub struct NodeService {
     node_id: String,
     config: DriverConfig,
-    volumes: Arc<Registry>,
+    state: std::path::PathBuf,
+    pub(super) volumes: Arc<Registry>,
 }
 
 impl NodeService {
@@ -81,6 +82,7 @@ impl NodeService {
         Ok(Self {
             node_id,
             config,
+            state: state.to_path_buf(),
             volumes: Registry::recover(state)?,
         })
     }
@@ -491,10 +493,11 @@ impl Node for NodeService {
 
         info!(use_nbd = use_nbd, nbd_host = %nbd_host, nbd_port_start = nbd_port_start, "NodePublishVolume: NBD config");
 
+        let state = self.state.clone();
         // The device + filesystem work is blocking; run it off the async runtime.
         let result = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
             if encrypted {
-                encryption::check_memory()?;
+                encryption::check_memory(&state)?;
             }
             volume.prepare(encrypted)?;
             let raw_device = volume.attach(overlay_dirs.clone(), encrypted, || {
