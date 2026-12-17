@@ -1,13 +1,15 @@
-# Artifact Hub repository metadata file.
+# Published alongside index.yaml at the root of the Helm repository.
 #
-# This file is published to the root of the Helm chart repository (the same
-# location as index.yaml) so Artifact Hub can verify ownership of the repo and
-# display the configured owners. See:
-# https://artifacthub.io/docs/topics/repositories/#helm-charts-repositories
-#
-# After the repository has been added to Artifact Hub, copy the generated
-# repositoryID below to formally claim ownership.
+# For Verified Publisher status, copy the repository ID from the Artifact Hub
+# control panel below and publish it with the next chart release. Artifact Hub
+# rechecks verification only when index.yaml changes, ignoring its generated
+# timestamp. Updating this file alone is not enough.
+# https://artifacthub.io/docs/topics/repositories/#verified-publisher
 repositoryID: ""
+
+# To claim an existing listing, include your Artifact Hub sign-in email in
+# owners, then select Claim Ownership in the control panel. No ID is required.
+# https://artifacthub.io/docs/topics/repositories/#ownership-claim
 owners:
   - name: tg123
     email: farmer1992@gmail.com
