@@ -76,9 +76,10 @@ libc = "0.2.186"
 # Gated behind the `csi` feature.  Pulls in a gRPC stack (tonic/prost) used to
 # implement the Container Storage Interface so a Kubernetes PVC can be backed by
 # a ublk Azure Page Blob device.  Requires `protoc` at build time.
-tonic = { version = "0.12.3", features = ["tls-webpki-roots"], optional = true }
-prost = { version = "0.13.4", optional = true }
-prost-types = { version = "0.13.4", optional = true }
+tonic = { version = "0.14.9", features = ["tls-ring", "tls-webpki-roots"], optional = true }
+tonic-prost = { version = "0.14.9", optional = true }
+prost = { version = "0.14", optional = true }
+prost-types = { version = "0.14", optional = true }
 tokio-stream = { version = "0.1.17", features = ["net"], optional = true }
 hpke = { version = "0.13", default-features = false, features = ["alloc", "x25519"], optional = true }
 rand = { version = "0.9", optional = true }
@@ -99,7 +100,7 @@ k8s-openapi = { version = "0.24.0", features = ["latest"], optional = true }
 
 [build-dependencies]
 # Only used when the `csi` feature is enabled (build.rs checks CARGO_FEATURE_CSI).
-tonic-build = "0.12.3"
+tonic-prost-build = "0.14.9"
 
 [features]
 # The shipped binary is the full node plugin, so `ublk` and `csi` (which pulls
@@ -129,7 +130,7 @@ coordination = ["dep:kube", "dep:k8s-openapi"]
 # side can attach block devices and guard mounts with the cluster + blob locks.
 # Opt out with `--no-default-features`.
 csi = [
-    "dep:tonic", "dep:prost", "dep:prost-types", "dep:tokio-stream", "coordination",
+    "dep:tonic", "dep:tonic-prost", "dep:prost", "dep:prost-types", "dep:tokio-stream", "coordination",
     "dep:hpke", "dep:rand", "dep:reqwest", "dep:ring", "dep:rustls", "dep:serde", "dep:serde_json",
     "dep:tempfile", "dep:zeroize",
 ]

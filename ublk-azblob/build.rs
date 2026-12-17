@@ -14,12 +14,12 @@ fn main() {
 
     println!("cargo:rerun-if-changed=proto/csi/csi.proto");
 
-    tonic_build::configure()
+    tonic_prost_build::configure()
         .build_server(true)
         .build_client(false)
         .compile_protos(&["proto/csi/csi.proto"], &["proto/csi"])
         .expect("compile CSI proto (is `protoc` installed?)");
 
     println!("cargo:rerun-if-changed=proto/broker.proto");
-    tonic_build::compile_protos("proto/broker.proto").expect("compile key broker proto");
+    tonic_prost_build::compile_protos("proto/broker.proto").expect("compile key broker proto");
 }
