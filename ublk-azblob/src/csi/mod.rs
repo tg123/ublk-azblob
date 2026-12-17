@@ -197,6 +197,7 @@ pub async fn run_csi(
     }
     if matches!(role, Role::Node | Role::All) {
         info!(node_id = %node_id, "enabling CSI node service");
+        mount::check_pidfd_support()?;
         // The chart mounts the driver-specific hostPath at the socket directory.
         let state = endpoint
             .strip_prefix("unix://")

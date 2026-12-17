@@ -8,6 +8,9 @@ use std::fs::{self, File};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::Child;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use tracing::{info, warn};
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -91,11 +94,14 @@ fn legacy_start(pid: u32, target: &str) -> Option<u64> {
     }
     let exe = fs::read_link(format!("/proc/{pid}/exe")).ok()?;
     let cmd = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
-    if exe.file_name()? == "ublk-azblob" && cmd.split(|&c| c == 0).nth(1)? == b"run" {
-        Some(started)
-    } else {
-        None
-    }
+    legacy_server(&exe, &cmd).then_some(started)
+}
+
+fn legacy_server(exe: &Path, cmd: &[u8]) -> bool {
+    matches!(
+        exe.file_name().and_then(|name| name.to_str()),
+        Some("ublk-azblob" | "ublk-azblob (deleted)")
+    ) && cmd.split(|&c| c == 0).nth(1) == Some(b"run".as_slice())
 }
 
 impl Published {
@@ -127,15 +133,11 @@ impl Published {
         Ok(target.is_some() && backing.is_some())
     }
 
-    fn stop(&mut self) -> Result<()> {
+    fn stop(&mut self, timeout: Duration) -> Result<()> {
         if let Some(child) = &mut self.child {
-            // Once reaped by try_wait(), the numeric PID is unsafe to signal.
-            if child.try_wait()?.is_none() {
-                mount::signal_pid(child.id(), libc::SIGINT);
-                child.wait()?;
-            }
+            mount::stop_child(child, timeout)?;
         } else if let Some(started) = self.started {
-            mount::stop_recovered(self.pid, started)?;
+            mount::stop_recovered(self.pid, started, timeout)?;
         } else {
             warn!(
                 pid = self.pid,
@@ -146,27 +148,95 @@ impl Published {
     }
 }
 
+#[derive(Default)]
+struct Slot {
+    // Visible without taking another volume's operation lock, even during
+    // discovery, rollback or a slow teardown.
+    target: Option<String>,
+    record: Arc<AsyncMutex<Option<Published>>>,
+}
+
 pub(super) struct Registry {
-    volumes: HashMap<String, Published>,
+    volumes: Mutex<HashMap<String, Slot>>,
+    discovery: Mutex<()>,
+    stop_timeout: Duration,
     root: PathBuf,
     dir: File,
     boot_id: String,
 }
 
+pub(super) struct Operation {
+    registry: Arc<Registry>,
+    id: String,
+    target: String,
+    record: OwnedMutexGuard<Option<Published>>,
+}
+
+impl Drop for Operation {
+    fn drop(&mut self) {
+        if self.record.is_none() {
+            let mut volumes = self.registry.volumes.lock().unwrap();
+            let slot = volumes.get_mut(&self.id).unwrap();
+            slot.target = None;
+            // Only remove unused slots when no waiter has cloned the lock.
+            if Arc::strong_count(&slot.record) == 2 {
+                volumes.remove(&self.id);
+            }
+        }
+    }
+}
+
 impl Registry {
-    pub fn recover(root: &Path) -> Result<Self> {
+    fn slot(&self, id: &str) -> Arc<AsyncMutex<Option<Published>>> {
+        self.volumes
+            .lock()
+            .unwrap()
+            .entry(id.to_owned())
+            .or_default()
+            .record
+            .clone()
+    }
+
+    pub async fn lock(self: &Arc<Self>, id: &str, target: &str) -> Operation {
+        let record = self.slot(id).lock_owned().await;
+        Operation {
+            registry: self.clone(),
+            id: id.to_owned(),
+            target: target.to_owned(),
+            record,
+        }
+    }
+
+    // Startup runs before the node starts accepting requests.
+    fn restore(self: &Arc<Self>, p: Published) -> Operation {
+        let id = p.volume_id.clone();
+        let target = p.target.clone();
+        let mut record = self.slot(&id).try_lock_owned().unwrap();
+        self.volumes.lock().unwrap().get_mut(&id).unwrap().target = Some(target.clone());
+        *record = Some(p);
+        Operation {
+            registry: self.clone(),
+            id,
+            target,
+            record,
+        }
+    }
+
+    pub fn recover(root: &Path) -> Result<Arc<Self>> {
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(root)?;
         let dir = File::open(root)?;
         dir.try_lock().context("lock node recovery directory")?;
-        let mut registry = Self {
-            volumes: HashMap::new(),
+        let registry = Arc::new(Self {
+            volumes: Mutex::default(),
+            discovery: Mutex::new(()),
+            stop_timeout: Duration::from_secs(30),
             root: root.to_owned(),
             dir,
             boot_id: fs::read_to_string("/proc/sys/kernel/random/boot_id")?,
-        };
+        });
         let mounts = mount::mounts()?;
         for entry in fs::read_dir(root)? {
             let path = entry?.path();
@@ -189,13 +259,13 @@ impl Registry {
                     Ok(mounted) => mounted,
                     Err(e) => {
                         warn!(volume_id = %id, error = %e, "cannot verify mount ownership; retaining journal");
-                        registry.volumes.insert(id, p);
+                        registry.restore(p);
                         continue;
                     }
                 };
-            registry.volumes.insert(id.clone(), p);
+            let mut volume = registry.restore(p);
             if !live {
-                if let Err(e) = registry.teardown(&id) {
+                if let Err(e) = volume.teardown() {
                     warn!(volume_id = %id, error = %e, "cleanup pending; will retry on next request");
                 }
             }
@@ -205,12 +275,12 @@ impl Registry {
     }
 
     // Older releases only wrote a sidecar next to the live target.
-    fn readopt_targets(&mut self, targets: Vec<String>) -> Result<()> {
+    fn readopt_targets(self: &Arc<Self>, targets: Vec<String>) -> Result<()> {
         for target in targets {
             let Some(meta) = mount::read_volume_meta(&target) else {
                 continue;
             };
-            if self.volumes.contains_key(&meta.volume_id) {
+            if self.volumes.lock().unwrap().contains_key(&meta.volume_id) {
                 continue;
             }
             let raw_device = if meta.device == mapper(&meta.volume_id) {
@@ -233,7 +303,7 @@ impl Registry {
             };
             self.save(&p)?;
             mount::remove_volume_meta(&p.target);
-            self.volumes.insert(p.volume_id.clone(), p);
+            self.restore(p);
         }
         Ok(())
     }
@@ -252,85 +322,6 @@ impl Registry {
         Ok(())
     }
 
-    pub fn published(&self, id: &str, target: &str, encrypted: bool) -> Result<bool> {
-        let Some(p) = self.volumes.get(id) else {
-            return Ok(false);
-        };
-        if p.tearing_down || !p.mounted(&mount::mounts()?)? {
-            return Ok(false);
-        }
-        ensure!(
-            p.target == target && encrypted == p.device.starts_with(encryption::MAPPER_PREFIX),
-            "volume already published with a different target or encryption mode"
-        );
-        Ok(true)
-    }
-
-    pub fn prepare(&mut self, id: &str, target: &str, encrypted: bool) -> Result<()> {
-        if self.volumes.contains_key(id) {
-            self.teardown(id)?;
-        }
-        ensure!(
-            !self.volumes.values().any(|p| p.target == target)
-                && !mount::mounts()?.iter().any(|m| m.mountpoint == target),
-            "target already in use"
-        );
-        if encrypted {
-            ensure!(
-                mapper_backing(Path::new("/sys/block"), id)?.is_none(),
-                "mapper already in use"
-            );
-        }
-        Ok(())
-    }
-
-    pub fn attach(
-        &mut self,
-        id: &str,
-        target: &str,
-        overlay: Option<mount::OverlayDirs>,
-        encrypted: bool,
-        child: Child,
-        discover: impl FnOnce(&mut Child) -> Result<String>,
-    ) -> Result<String> {
-        let pid = child.id();
-        let mut p = Published {
-            child: Some(child),
-            pid,
-            started: None,
-            boot_id: self.boot_id.clone(),
-            volume_id: id.to_owned(),
-            target: target.to_owned(),
-            device: String::new(),
-            raw_device: None,
-            overlay,
-            tearing_down: false,
-        };
-        let result = (|| {
-            p.started = Some(mount::start_time(pid)?);
-            self.save(&p)?;
-            let child = p.child.as_mut().unwrap();
-            let raw = discover(child)?;
-            mount::drain_child_output(child);
-            if encrypted {
-                p.device = mapper(id);
-                p.raw_device = Some(raw.clone());
-            } else {
-                p.device = raw.clone();
-            }
-            self.save(&p)?;
-            Ok(raw)
-        })();
-        if result.is_err() {
-            // No activation has been attempted yet.
-            p.stop()?;
-            self.forget(id)?;
-        } else {
-            self.volumes.insert(id.to_owned(), p);
-        }
-        result
-    }
-
     fn forget(&self, id: &str) -> Result<()> {
         match fs::remove_file(self.path(id)) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -341,13 +332,113 @@ impl Registry {
             }
         }
     }
+}
 
-    pub fn unpublish(&mut self, id: &str, target: &str) -> Result<()> {
-        if self.volumes.get(id).is_some_and(|p| p.target == target) {
-            return self.teardown(id);
+impl Operation {
+    pub fn published(&self, encrypted: bool) -> Result<bool> {
+        let Some(p) = self.record.as_ref() else {
+            return Ok(false);
+        };
+        if p.tearing_down || !p.mounted(&mount::mounts()?)? {
+            return Ok(false);
         }
         ensure!(
-            !mount::mounts()?.iter().any(|m| m.mountpoint == target),
+            p.target == self.target && encrypted == p.device.starts_with(encryption::MAPPER_PREFIX),
+            "volume already published with a different target or encryption mode"
+        );
+        Ok(true)
+    }
+
+    pub fn prepare(&mut self, encrypted: bool) -> Result<()> {
+        if self.record.is_some() {
+            self.teardown()?;
+        }
+        {
+            let mut volumes = self.registry.volumes.lock().unwrap();
+            ensure!(
+                !volumes
+                    .iter()
+                    .any(|(id, slot)| id != &self.id && slot.target.as_ref() == Some(&self.target)),
+                "target already in use"
+            );
+            volumes.get_mut(&self.id).unwrap().target = Some(self.target.clone());
+        }
+        ensure!(
+            !mount::mounts()?.iter().any(|m| m.mountpoint == self.target),
+            "target already in use"
+        );
+        if encrypted {
+            ensure!(
+                mapper_backing(Path::new("/sys/block"), &self.id)?.is_none(),
+                "mapper already in use"
+            );
+        }
+        Ok(())
+    }
+
+    pub fn attach<F: FnOnce(&mut Child) -> Result<String>>(
+        &mut self,
+        overlay: Option<mount::OverlayDirs>,
+        encrypted: bool,
+        spawn: impl FnOnce() -> Result<(Child, F)>,
+    ) -> Result<String> {
+        // The before/after ublk scan and NBD selection are node-wide. On
+        // timeout, stop the undiscovered child before another scan can
+        // mistake its late-arriving device for the next volume's.
+        let _discovery = self.registry.discovery.lock().unwrap();
+        let (child, discover) = spawn()?;
+        let pid = child.id();
+        let mut p = Published {
+            child: Some(child),
+            pid,
+            started: None,
+            boot_id: self.registry.boot_id.clone(),
+            volume_id: self.id.clone(),
+            target: self.target.clone(),
+            device: String::new(),
+            raw_device: None,
+            overlay,
+            tearing_down: false,
+        };
+        let result = (|| {
+            p.started = Some(mount::start_time(pid)?);
+            self.registry.save(&p)?;
+            let child = p.child.as_mut().unwrap();
+            mount::release_device(child)?;
+            let raw = discover(child)?;
+            mount::drain_child_output(child);
+            if encrypted {
+                p.device = mapper(&self.id);
+                p.raw_device = Some(raw.clone());
+            } else {
+                p.device = raw.clone();
+            }
+            self.registry.save(&p)?;
+            Ok(raw)
+        })();
+        *self.record = Some(p);
+        if result.is_err() {
+            // No activation has been attempted yet.
+            let p = self.record.as_mut().unwrap();
+            p.tearing_down = true;
+            mount::drain_child_output(p.child.as_mut().unwrap());
+            p.stop(self.registry.stop_timeout)?;
+            self.registry.forget(&self.id)?;
+            *self.record = None;
+        }
+        result
+    }
+
+    pub fn unpublish(&mut self) -> Result<()> {
+        if self
+            .record
+            .as_ref()
+            .is_some_and(|p| p.target == self.target)
+        {
+            return self.teardown();
+        }
+        ensure!(
+            !mount::mounts()?.iter().any(|m| m.mountpoint == self.target),
             "target mounted without matching volume ownership"
         );
         Ok(())
@@ -355,8 +446,8 @@ impl Registry {
 
     /// Leave the entry in place on *any* error. In particular the child must
     /// continue serving a busy overlay lower or an unlocked mapper.
-    pub fn teardown(&mut self, id: &str) -> Result<()> {
-        self.teardown_with(id, |device, raw| {
+    pub fn teardown(&mut self) -> Result<()> {
+        self.teardown_with(|id, device, raw| {
             if mapper_exists(Path::new("/sys/block"), id, raw)? {
                 encryption::close(device)?;
             }
@@ -364,14 +455,11 @@ impl Registry {
         })
     }
 
-    fn teardown_with(
-        &mut self,
-        id: &str,
-        close: impl FnOnce(&str, &str) -> Result<()>,
-    ) -> Result<()> {
-        self.volumes.get_mut(id).unwrap().tearing_down = true;
-        let p = &self.volumes[id];
-        self.save(p)?;
+    fn teardown_with(&mut self, close: impl FnOnce(&str, &str, &str) -> Result<()>) -> Result<()> {
+        let id = &self.id;
+        let p = self.record.as_mut().unwrap();
+        p.tearing_down = true;
+        self.registry.save(p)?;
         if !p.device.is_empty() {
             let mounted = p.mounted(&mount::mounts()?)?;
             if let Some(dirs) = &p.overlay {
@@ -385,14 +473,13 @@ impl Registry {
                     .as_deref()
                     .context("missing mapper ownership")?;
                 ensure!(p.device == mapper(id), "unexpected mapper name");
-                close(&p.device, raw)?;
+                close(id, &p.device, raw)?;
             }
         }
         info!(volume_id = id, pid = p.pid, "stopping device");
-        let p = self.volumes.get_mut(id).unwrap();
-        p.stop()?;
-        self.forget(id)?;
-        self.volumes.remove(id);
+        p.stop(self.registry.stop_timeout)?;
+        self.registry.forget(id)?;
+        *self.record = None;
         Ok(())
     }
 }
@@ -400,12 +487,122 @@ impl Registry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::Command;
+    use std::process::{Command, Stdio};
 
     #[test]
-    fn legacy_overlay_is_readopted_once() -> Result<()> {
+    fn legacy_server_accepts_only_expected_binary_and_run_command() {
+        let exe = Path::new("/bin/ublk-azblob (deleted)");
+        assert!(legacy_server(exe, b"ublk-azblob\0run\0"));
+        assert!(legacy_server(Path::new("/bin/ublk-azblob"), b"app\0run\0"));
+        assert!(!legacy_server(exe, b"ublk-azblob\0csi\0"));
+        assert!(!legacy_server(
+            Path::new("/bin/ublk-azblob-old"),
+            b"app\0run\0"
+        ));
+    }
+
+    #[tokio::test]
+    async fn cancelled_rpc_retains_volume_and_target_until_blocking_work_finishes() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let registry = Registry::recover(root.path())?;
+        let mut first = registry.lock("one", "/first").await;
+        first.prepare(false)?;
+        let (finish, wait) = std::sync::mpsc::channel();
+        drop(tokio::task::spawn_blocking(move || {
+            let _ = wait.recv();
+            drop(first);
+        }));
+        let mut retry = Box::pin(registry.lock("one", "/other"));
+        assert!(futures::poll!(&mut retry).is_pending());
+        let mut unrelated = registry.lock("two", "/second").await;
+        unrelated.prepare(false)?;
+        let mut conflicting = registry.lock("three", "/first").await;
+        assert!(conflicting.prepare(false).is_err());
+        finish.send(())?;
+        retry.await.prepare(false)?;
+        conflicting.prepare(false)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn discovery_receives_start_token_and_durable_process_identity() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let registry = Registry::recover(root.path())?;
+        let mut volume = registry.lock("vol", "/new").await;
+        volume.prepare(false)?;
+        volume.attach(None, false, || {
+            let child = Command::new("cat")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()?;
+            Ok((child, |child: &mut Child| {
+                mount::wait_for_journal(child.stdout.take().unwrap())?;
+                let p: Published = serde_json::from_reader(File::open(registry.path("vol"))?)?;
+                assert_eq!(p.pid, child.id());
+                assert!(p.started.is_some());
+                assert!(p.device.is_empty());
+                Ok("/dev/nbd9".into())
+            }))
+        })?;
+        volume.teardown()?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_discovery_and_unpublish_keep_stuck_child_for_retry() -> Result<()> {
+        use std::io::Read;
+
         let root = tempfile::tempdir()?;
         let mut registry = Registry::recover(root.path())?;
+        Arc::get_mut(&mut registry).unwrap().stop_timeout = Duration::from_millis(20);
+        let mut volume = registry.lock("vol", "/new").await;
+        volume.prepare(false)?;
+        let error = volume
+            .attach(None, false, || {
+                let child = Command::new("sh")
+                    .args(["-c", "trap '' INT; printf x; exec sleep 60"])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .spawn()?;
+                Ok((child, |child: &mut Child| {
+                    // Do not start cleanup until SIGINT is ignored.
+                    child.stdout.take().unwrap().read_exact(&mut [0])?;
+                    anyhow::bail!("discovery failed")
+                }))
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("timed out stopping"));
+        assert!(registry.path("vol").is_file());
+        drop(volume);
+        let mut retry = registry.lock("vol", "/new").await;
+        assert!(retry.unpublish().is_err());
+        let child = retry.record.as_mut().unwrap().child.as_mut().unwrap();
+        assert!(child.try_wait()?.is_none());
+        assert!(registry.path("vol").is_file());
+        child.kill()?;
+        drop(retry);
+        Arc::get_mut(&mut registry).unwrap().stop_timeout = Duration::from_secs(5);
+        registry.lock("vol", "/new").await.unpublish()?;
+        assert!(!registry.path("vol").exists());
+        Ok(())
+    }
+
+    fn attach_sleep(volume: &mut Operation) -> Result<()> {
+        volume.prepare(true)?;
+        volume.attach(None, true, || {
+            let child = Command::new("sleep")
+                .arg("60")
+                .stdin(Stdio::piped())
+                .spawn()?;
+            Ok((child, |_: &mut Child| Ok("/dev/nbd9".into())))
+        })?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn legacy_overlay_is_readopted_once() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let registry = Registry::recover(root.path())?;
         let target = root.path().join("mount").to_string_lossy().into_owned();
         let meta = mount::VolumeMeta {
             volume_id: "vol".into(),
@@ -422,8 +619,9 @@ mod tests {
         ])?;
         assert!(registry.path("vol").is_file());
         assert!(!mount::meta_path(&target).exists());
-        assert_eq!(registry.volumes.len(), 1);
-        let p = &registry.volumes["vol"];
+        assert_eq!(registry.volumes.lock().unwrap().len(), 1);
+        let volume = registry.lock("vol", &target).await;
+        let p = volume.record.as_ref().unwrap();
         assert!(p.child.is_none());
         assert_eq!(
             (&p.target, &p.device, p.pid, &p.overlay),
@@ -448,55 +646,43 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn failed_close_retains_child_and_retry_state() -> Result<()> {
+    #[tokio::test]
+    async fn failed_close_retains_child_and_retry_state() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let mut registry = Registry::recover(root.path())?;
-        let child = Command::new("sleep").arg("60").spawn()?;
-        registry.attach("vol", "/new", None, true, child, |_| Ok("/dev/nbd9".into()))?;
-        registry.unpublish("vol", "/old")?;
-        assert!(registry
-            .teardown_with("vol", |_, _| anyhow::bail!("busy"))
+        let registry = Registry::recover(root.path())?;
+        attach_sleep(&mut registry.lock("vol", "/new").await)?;
+        registry.lock("vol", "/old").await.unpublish()?;
+        let mut volume = registry.lock("vol", "/new").await;
+        assert!(volume
+            .teardown_with(|_, _, _| anyhow::bail!("busy"))
             .is_err());
         let p: Published = serde_json::from_reader(File::open(registry.path("vol"))?)?;
         assert!(p.tearing_down);
-        assert!(!registry.published("vol", "/new", true)?);
-        let child = registry
-            .volumes
-            .get_mut("vol")
-            .unwrap()
-            .child
-            .as_mut()
-            .unwrap();
+        assert!(!volume.published(true)?);
+        let child = volume.record.as_mut().unwrap().child.as_mut().unwrap();
         assert!(child.try_wait()?.is_none());
-        registry.teardown_with("vol", |_, _| Ok(()))?;
+        volume.teardown_with(|_, _, _| Ok(()))?;
+        drop(volume);
         assert!(!registry.path("vol").exists());
-        assert!(registry.volumes.is_empty());
+        assert!(registry.volumes.lock().unwrap().is_empty());
         Ok(())
     }
 
-    #[test]
-    fn restart_reconciles_unmounted_records_without_a_target_directory() -> Result<()> {
+    #[tokio::test]
+    async fn restart_reconciles_unmounted_records_without_a_target_directory() -> Result<()> {
         let root = tempfile::tempdir()?;
         for tearing_down in [false, true] {
-            let mut registry = Registry::recover(root.path())?;
-            let child = Command::new("sleep").arg("60").spawn()?;
-            registry.attach("vol", "/not-mounted", None, true, child, |_| {
-                Ok("/dev/nbd9".into())
-            })?;
-            let mut child = registry
-                .volumes
-                .get_mut("vol")
-                .unwrap()
-                .child
-                .take()
-                .unwrap();
+            let registry = Registry::recover(root.path())?;
+            let mut volume = registry.lock("vol", "/not-mounted").await;
+            attach_sleep(&mut volume)?;
+            let mut child = volume.record.as_mut().unwrap().child.take().unwrap();
             if tearing_down {
-                let _ = registry.teardown_with("vol", |_, _| anyhow::bail!("busy"));
+                let _ = volume.teardown_with(|_, _, _| anyhow::bail!("busy"));
             }
+            drop(volume);
             drop(registry);
             let recovered = Registry::recover(root.path())?;
-            assert!(recovered.volumes.is_empty());
+            assert!(recovered.volumes.lock().unwrap().is_empty());
             assert!(!recovered.path("vol").exists());
             assert!(child.try_wait()?.is_some());
         }

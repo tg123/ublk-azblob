@@ -4,8 +4,9 @@
 //! `blkid`, `umount` and poll `/dev`); the node service runs them on a blocking thread.
 
 use std::collections::HashSet;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::net::{TcpListener, ToSocketAddrs};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -114,9 +115,10 @@ pub fn spawn_device(
     let exe = std::env::current_exe().context("resolve current executable")?;
     let mut cmd = Command::new(exe);
     cmd.arg("run")
+        .arg("--csi-wait-for-journal")
         .arg("--size")
         .arg(size.to_string())
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
@@ -137,6 +139,26 @@ pub fn spawn_device(
         "spawned device process"
     );
     Ok(child)
+}
+
+/// EOF means the node plugin died before recording this process. Do not
+/// acquire a lease or create a device unless explicitly released.
+pub fn wait_for_journal(mut input: impl Read) -> anyhow::Result<()> {
+    let mut token = [0];
+    input
+        .read_exact(&mut token)
+        .context("CSI startup gate closed")?;
+    anyhow::ensure!(token == [1], "invalid CSI startup token");
+    Ok(())
+}
+
+pub fn release_device(child: &mut Child) -> anyhow::Result<()> {
+    child
+        .stdin
+        .take()
+        .context("missing CSI startup gate")?
+        .write_all(&[1])
+        .context("release CSI startup gate")
 }
 
 /// Wait until a `/dev/ublkbN` node appears that was not in `before`, returning
@@ -664,16 +686,6 @@ pub fn umount(target: &str) -> anyhow::Result<()> {
     bail!("umount {target} failed: {}", stderr.trim());
 }
 
-/// Send `sig` to process `pid`, logging (but not failing) if delivery fails.
-pub fn signal_pid(pid: u32, sig: i32) {
-    // SAFETY: `kill` is safe to call with any pid / signal number.
-    let rc = unsafe { libc::kill(pid as libc::pid_t, sig) };
-    if rc != 0 {
-        let err = std::io::Error::last_os_error();
-        warn!("kill(pid={pid}, sig={sig}) failed: {err}");
-    }
-}
-
 /// Run a command to completion, returning an error (with captured stderr) on
 /// non-zero exit.
 fn run(cmd: &str, args: &[&str]) -> anyhow::Result<()> {
@@ -880,39 +892,71 @@ pub fn start_time(pid: u32) -> std::io::Result<u64> {
         .ok_or_else(|| std::io::Error::other("missing process start time"))
 }
 
-/// Pin the process before checking its identity so PID reuse cannot redirect
-/// the signal. The caller has already checked that this is the same boot.
-pub fn stop_recovered(pid: u32, started: u64) -> anyhow::Result<()> {
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+fn pidfd_open(pid: u32) -> std::io::Result<OwnedFd> {
     // SAFETY: pidfd_open returns a fresh descriptor on success.
     let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
     if fd < 0 {
-        let err = std::io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::ESRCH) {
-            return Ok(());
-        }
-        return Err(err.into());
+        return Err(std::io::Error::last_os_error());
     }
     // SAFETY: this is the sole owner of the valid descriptor returned above.
-    let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
+}
+
+fn pidfd_signal(fd: &OwnedFd, signal: i32) -> std::io::Result<()> {
+    // SAFETY: fd is pinned above and no siginfo is supplied.
+    if unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            fd.as_raw_fd(),
+            signal,
+            std::ptr::null::<libc::siginfo_t>(),
+            0,
+        )
+    } < 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Probe both syscalls before recovery or serving the first publish. Signal
+/// zero checks permissions without delivering a signal.
+pub fn check_pidfd_support() -> anyhow::Result<()> {
+    let fd = pidfd_open(std::process::id())
+        .context("CSI node requires pidfd_open (Linux 5.3+ or backport)")?;
+    pidfd_signal(&fd, 0).context("CSI node requires pidfd_send_signal")
+}
+
+/// Pin the process before checking its identity so PID reuse cannot redirect
+/// the signal. The caller has already checked that this is the same boot.
+pub fn stop_recovered(pid: u32, started: u64, timeout: Duration) -> anyhow::Result<()> {
+    let fd = match pidfd_open(pid) {
+        Ok(fd) => fd,
+        Err(e) if e.raw_os_error() == Some(libc::ESRCH) => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
     match start_time(pid) {
         Ok(current) if current != started => return Ok(()),
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e.into()),
     }
-    // SAFETY: fd is pinned above and no siginfo is supplied.
-    if unsafe {
-        libc::syscall(
-            libc::SYS_pidfd_send_signal,
-            fd.as_raw_fd(),
-            libc::SIGINT,
-            std::ptr::null::<libc::siginfo_t>(),
-            0,
-        )
-    } < 0
-    {
-        let err = std::io::Error::last_os_error();
+    signal_and_wait(fd, pid, timeout)
+}
+
+/// A live child cannot have its PID reused until we reap it. Reap only
+/// after the pidfd reports exit, and retain the handle on timeout.
+pub fn stop_child(child: &mut Child, timeout: Duration) -> anyhow::Result<()> {
+    drop(child.stdin.take());
+    if child.try_wait()?.is_none() {
+        signal_and_wait(pidfd_open(child.id())?, child.id(), timeout)?;
+        anyhow::ensure!(child.try_wait()?.is_some(), "child has not exited");
+    }
+    Ok(())
+}
+
+fn signal_and_wait(fd: OwnedFd, pid: u32, timeout: Duration) -> anyhow::Result<()> {
+    if let Err(err) = pidfd_signal(&fd, libc::SIGINT) {
         if err.raw_os_error() != Some(libc::ESRCH) {
             return Err(err.into());
         }
@@ -922,10 +966,15 @@ pub fn stop_recovered(pid: u32, started: u64) -> anyhow::Result<()> {
         events: libc::POLLIN,
         revents: 0,
     };
+    let timeout_ms = timeout.as_millis().try_into()?;
     // SAFETY: one valid pollfd, kept alive for the duration of the call.
-    let rc = unsafe { libc::poll(&mut poll, 1, 30_000) };
+    let rc = unsafe { libc::poll(&mut poll, 1, timeout_ms) };
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    anyhow::ensure!(rc != 0, "timed out stopping device child {pid}");
     anyhow::ensure!(
-        rc > 0 && poll.revents & libc::POLLIN != 0,
+        poll.revents & libc::POLLIN != 0,
         "failed waiting for device child {pid} to exit"
     );
     Ok(())
@@ -1272,14 +1321,22 @@ mod tests {
     }
 
     #[test]
+    fn child_startup_rejects_parent_eof_and_invalid_token() {
+        assert!(wait_for_journal(std::io::empty()).is_err());
+        assert!(wait_for_journal(&[0][..]).is_err());
+    }
+
+    #[test]
     fn recovered_child_signal_requires_matching_start_time() {
+        check_pidfd_support().unwrap();
         let mut child = Command::new("sleep").arg("60").spawn().unwrap();
         let pid = child.id();
         let started = start_time(pid).unwrap();
-        stop_recovered(pid, started + 1).unwrap();
+        let timeout = Duration::from_secs(5);
+        stop_recovered(pid, started + 1, timeout).unwrap();
         assert!(child.try_wait().unwrap().is_none());
-        stop_recovered(pid, started).unwrap();
+        stop_recovered(pid, started, timeout).unwrap();
         child.wait().unwrap();
-        stop_recovered(pid, started).unwrap();
+        stop_recovered(pid, started, timeout).unwrap();
     }
 }

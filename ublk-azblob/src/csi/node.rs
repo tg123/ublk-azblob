@@ -10,7 +10,6 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::Mutex;
 use tonic::{Request, Response, Status};
 use tracing::{error, info, instrument, warn};
 
@@ -74,8 +73,7 @@ fn cache_share_pages(ctx: &HashMap<String, String>, inherited: Option<&str>) -> 
 pub struct NodeService {
     node_id: String,
     config: DriverConfig,
-    /// Serialize discovery and teardown, including the idempotency checks.
-    volumes: Arc<Mutex<Registry>>,
+    volumes: Arc<Registry>,
 }
 
 impl NodeService {
@@ -83,7 +81,7 @@ impl NodeService {
         Ok(Self {
             node_id,
             config,
-            volumes: Arc::new(Mutex::new(Registry::recover(state)?)),
+            volumes: Registry::recover(state)?,
         })
     }
 
@@ -110,6 +108,19 @@ impl NodeService {
         // placeholder is substituted here so the child sees a resolved URL.
         let snapshot = get("snapshot").filter(|s| !s.is_empty());
         let blob_url = child_blob_url(&endpoint, &account, &container, &blob, snapshot.as_deref());
+        // The child reparses this URL, while first-format checks use the
+        // original names. Never attach a different disk from the one checked.
+        if encryption::enabled(ctx)? {
+            let resolved = crate::bloburl::parse_blob_url(&blob_url)?;
+            anyhow::ensure!(
+                resolved.account == account
+                    && resolved.container == container
+                    && resolved.blob == blob
+                    && resolved.snapshot == snapshot
+                    && resolved.sas.is_none(),
+                "encrypted volume identity changed when constructing the device URL"
+            );
+        }
         let mut env = vec![("UBLK_BLOB_URL".to_string(), blob_url)];
 
         let account_key = secrets
@@ -265,11 +276,11 @@ impl Node for NodeService {
 
         let encrypted = encryption::enabled(&req.volume_context)
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
-        // Move the guard into the blocking task so cancellation cannot let a
-        // second request race the rest of this publish.
-        let mut volumes = self.volumes.clone().lock_owned().await;
-        if volumes
-            .published(&req.volume_id, &req.target_path, encrypted)
+        // Move the per-volume guard into the blocking task so cancellation
+        // cannot let a retry race the rest of this publish.
+        let mut volume = self.volumes.lock(&req.volume_id, &req.target_path).await;
+        if volume
+            .published(encrypted)
             .map_err(|e| Status::failed_precondition(e.to_string()))?
         {
             return Ok(Response::new(NodePublishVolumeResponse {}));
@@ -350,10 +361,13 @@ impl Node for NodeService {
         // StorageClass selects a snapshot.  A snapshot is immutable, so mounting
         // read-write over it would fail on first write; force a read-only mount
         // (and skip mkfs) in that case.
-        let device_read_only = req
+        let snapshot_id = req
             .volume_context
             .get("snapshot")
-            .is_some_and(|s| !s.is_empty());
+            .map(String::as_str)
+            .unwrap_or("");
+        let device_read_only = !snapshot_id.is_empty();
+        let encrypted_instance = encrypted.then(|| encryption::instance(&volume_id, snapshot_id));
         let readonly = req.readonly || device_read_only;
         // Ephemeral overlay: when the StorageClass opts in (`overlay: "true"`),
         // present a *writable* merged view over the immutable snapshot by
@@ -400,7 +414,11 @@ impl Node for NodeService {
                     )));
                 }
             }
-            Some(mount::overlay_dirs(&target, scratch_base, &volume_id))
+            Some(mount::overlay_dirs(
+                &target,
+                scratch_base,
+                encrypted_instance.as_deref().unwrap_or(&volume_id),
+            ))
         } else {
             None
         };
@@ -417,7 +435,7 @@ impl Node for NodeService {
             .volume_context
             .get("initializeLuks")
             .is_some_and(|s| s == "true");
-        if encrypted {
+        if let Some(cache_id) = encrypted_instance {
             let (snapshot, account, container, blob) = super::parse_volume_id(&volume_id)
                 .map_err(|e| Status::invalid_argument(e.to_string()))?;
             if node_id.is_empty()
@@ -435,13 +453,6 @@ impl Node for NodeService {
                     "invalid encrypted volume identity or template",
                 ));
             }
-            // Never reuse a writable cache for a snapshot, or alias different snapshots.
-            let snapshot_id = req
-                .volume_context
-                .get("snapshot")
-                .map(String::as_str)
-                .unwrap_or("");
-            let cache_id = encryption::instance(&volume_id, snapshot_id);
             env.push(("UBLK_CACHE_INSTANCE".into(), cache_id));
             env.push(("UBLK_DISABLE_BLOB_LOCK".into(), "false".into()));
         } else if initialize {
@@ -471,8 +482,8 @@ impl Node for NodeService {
             if encrypted {
                 encryption::check_memory()?;
             }
-            volumes.prepare(&volume_id, &target, encrypted)?;
-            let raw_device = {
+            volume.prepare(encrypted)?;
+            let raw_device = volume.attach(overlay_dirs.clone(), encrypted, || {
                 // Build NBD listen address if NBD mode is enabled
                 let nbd_listen = if use_nbd {
                     // Allocate a unique free port per volume so multiple volumes
@@ -497,18 +508,14 @@ impl Node for NodeService {
                 };
 
                 let child = mount::spawn_device(size, &env, nbd_listen.clone())?;
-                volumes.attach(
-                    &volume_id,
-                    &target,
-                    overlay_dirs.clone(),
-                    encrypted,
+                Ok((
                     child,
-                    |child| match nbd_listen {
+                    move |child: &mut std::process::Child| match nbd_listen {
                         Some(addr) => mount::wait_and_connect_nbd(&addr, child, DEVICE_TIMEOUT),
                         None => mount::wait_for_new_device(&ublk_before, child, DEVICE_TIMEOUT),
                     },
-                )?
-            };
+                ))
+            })?;
 
             let mut device = raw_device.clone();
             let outcome = (|| -> anyhow::Result<()> {
@@ -520,7 +527,7 @@ impl Node for NodeService {
                         &volume_id,
                         readonly,
                         initialize,
-                        || {
+                        |preparation| {
                             anyhow::ensure!(
                                 mount::fs_profile(&fs_type).mkfs_options.is_some(),
                                 "cannot format requested filesystem type"
@@ -543,7 +550,7 @@ impl Node for NodeService {
                             let backend =
                                 backend.with_page_list(crate::auth::build_pipeline(&auth)?);
                             tokio::runtime::Handle::current()
-                                .block_on(backend.verify_luks_initialization())
+                                .block_on(backend.verify_luks_initialization(preparation))
                         },
                     )?;
                     device = mapper;
@@ -589,7 +596,7 @@ impl Node for NodeService {
             })();
 
             if let Err(e) = outcome {
-                if let Err(rollback) = volumes.teardown(&volume_id) {
+                if let Err(rollback) = volume.teardown() {
                     warn!(%rollback, "publish rollback pending; retained device and journal");
                 }
                 return Err(e);
@@ -621,11 +628,8 @@ impl Node for NodeService {
             return Err(Status::invalid_argument("target path is required"));
         }
 
-        let mut volumes = self.volumes.clone().lock_owned().await;
-        let target = req.target_path.clone();
-        let volume_id = req.volume_id.clone();
-
-        let result = tokio::task::spawn_blocking(move || volumes.unpublish(&volume_id, &target))
+        let mut volume = self.volumes.lock(&req.volume_id, &req.target_path).await;
+        let result = tokio::task::spawn_blocking(move || volume.unpublish())
             .await
             .map_err(|e| Status::internal(format!("unpublish task panicked: {e}")))?;
 
@@ -782,6 +786,28 @@ mod tests {
         assert_eq!(r.container, "images");
         assert_eq!(r.blob, "golden/disk.vhd");
         assert_eq!(r.snapshot, None);
+    }
+
+    #[test]
+    fn encrypted_child_must_target_the_provisioned_blob() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = super::NodeService::new("node".into(), Default::default(), dir.path()).unwrap();
+        let mut ctx: HashMap<String, String> = [
+            ("encryption", "luks2"),
+            ("account", "acct"),
+            ("container", "disks"),
+            ("endpoint", "https://acct.blob.core.windows.net/"),
+            ("blob", "images/disk"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.into(), v.into()))
+        .collect();
+        let secrets = [("accountKey".into(), "test".into())].into();
+        assert!(node.child_env(&ctx, &secrets, "id").is_ok());
+        for name in ["disk?x=y", "disk#part", "other/../disk", "images//disk"] {
+            ctx.insert("blob".into(), name.into());
+            assert!(node.child_env(&ctx, &secrets, "id").is_err(), "{name}");
+        }
     }
 
     #[test]

@@ -176,6 +176,11 @@ struct Cli {
 enum Command {
     /// Provision a new page blob and start the ublk device.
     Run {
+        /// Only a CSI-spawned device waits for its durable journal entry.
+        #[cfg(feature = "csi")]
+        #[arg(long, hide = true)]
+        csi_wait_for_journal: bool,
+
         /// Device size in bytes (must be a multiple of 512).
         #[arg(long, env = "UBLK_DEV_SIZE")]
         size: u64,
@@ -610,6 +615,8 @@ async fn main() -> anyhow::Result<()> {
             keys::serve(args, identity).await?;
         }
         Command::Run {
+            #[cfg(feature = "csi")]
+            csi_wait_for_journal,
             size,
             create,
             nr_queues,
@@ -640,6 +647,10 @@ async fn main() -> anyhow::Result<()> {
             flush_concurrency,
             ref nbd,
         } => {
+            #[cfg(feature = "csi")]
+            if csi_wait_for_journal {
+                csi::mount::wait_for_journal(std::io::stdin().lock())?;
+            }
             let loc = cli.location()?;
             let auth = build_auth(&cli, &loc.account, loc.sas.as_deref())?;
             // Read-only is derived solely from selecting a snapshot: a snapshot
@@ -700,6 +711,11 @@ async fn main() -> anyhow::Result<()> {
             if let Some(g) = &guard {
                 azure_backend.set_lease_id(Some(g.lease_id().to_string()));
             }
+            let generation = if cache_dir.is_some() && !read_only {
+                azure_backend.cache_generation().await?
+            } else {
+                None
+            };
             let backend: Arc<dyn BlobBackend> = azure_backend;
 
             // Optional local-disk cache layer (memory → local disk → blob).
@@ -715,6 +731,10 @@ async fn main() -> anyhow::Result<()> {
                     .clone()
                     .map(|s| sanitize_cache_component(&s))
                     .unwrap_or_else(|| default_name.clone());
+                let name = match generation {
+                    Some(id) => format!("{name}-{id}"),
+                    None => name,
+                };
                 // Cross-process page sharing is forced OFF in the shipped binary
                 // for now: a snapshot read cache and a pre-upload write cache are
                 // both single-owner, so the cache never publishes to or reads

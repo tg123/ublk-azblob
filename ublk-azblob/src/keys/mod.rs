@@ -25,13 +25,14 @@ use rand::TryRngCore;
 use ring::digest::{digest, SHA256};
 use serde::Deserialize;
 use std::{
+    fmt,
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
 use tokio::{
-    sync::mpsc,
+    sync::{mpsc, Semaphore},
     time::{timeout, timeout_at, Instant},
 };
 use tokio_stream::wrappers::ReceiverStream;
@@ -44,6 +45,8 @@ use tonic::{
 use zeroize::Zeroizing;
 
 const TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_RELEASES: usize = 64;
+const MAX_STREAMS_PER_CONNECTION: u32 = 8;
 const INFO: &[u8] = b"ublk-azblob/unlock/v1";
 
 #[derive(Debug, clap::Args)]
@@ -91,6 +94,28 @@ enum Approval {
     Grpc(Channel),
 }
 
+// Only explicit policy and proof rejections should look like enrollment failures.
+#[derive(Debug)]
+struct Denied(&'static str);
+
+impl fmt::Display for Denied {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for Denied {}
+
+fn release_status(error: anyhow::Error) -> Status {
+    if error.is::<Denied>() {
+        tracing::warn!(error = %format_args!("{error:#}"), "key release denied");
+        Status::permission_denied("key release denied")
+    } else {
+        tracing::warn!(error = %format_args!("{error:#}"), "key release unavailable");
+        Status::unavailable("key release unavailable")
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Rule {
@@ -105,20 +130,27 @@ struct Rule {
 impl Approval {
     async fn lookup(&self, access: &Access) -> Result<Enrollment> {
         match self {
-            Self::Grpc(channel) => Ok(ApprovalClient::new(channel.clone())
-                .lookup(access.clone())
-                .await?
-                .into_inner()),
+            Self::Grpc(channel) => {
+                match ApprovalClient::new(channel.clone())
+                    .lookup(access.clone())
+                    .await
+                {
+                    Err(status) if status.code() == tonic::Code::PermissionDenied => {
+                        Err(status).context(Denied("approval denied"))
+                    }
+                    result => Ok(result.context("approval lookup")?.into_inner()),
+                }
+            }
             Self::File(path) => {
                 let rules: Vec<Rule> = serde_json::from_slice(&tokio::fs::read(path).await?)?;
                 let mut matches = rules
                     .iter()
                     .filter(|r| r.node == access.node && r.volumes.contains(&access.volume));
-                let rule = matches.next().context("no matching enrollment")?;
-                ensure!(matches.next().is_none(), "ambiguous enrollment");
+                let rule = matches.next().context(Denied("no matching enrollment"))?;
+                ensure!(matches.next().is_none(), Denied("ambiguous enrollment"));
                 ensure!(
                     !access.initialize || rule.initialize,
-                    "initialization not approved"
+                    Denied("initialization not approved")
                 );
                 Ok(Enrollment {
                     ak_der: STANDARD.decode(&rule.ak_der)?,
@@ -138,23 +170,25 @@ trait Wrapper: Send + Sync {
 struct Broker {
     approval: Approval,
     vault: Box<dyn Wrapper>,
+    releases: Arc<Semaphore>,
 }
 
 impl Broker {
     async fn respond(&self, nonce: &[u8], proof: Proof) -> Result<Reply> {
-        let binding = proof.binding.as_ref().context("missing binding")?;
-        let access = binding.access.as_ref().context("missing access")?;
+        let binding = proof.binding.as_ref().context(Denied("missing binding"))?;
+        let access = binding.access.as_ref().context(Denied("missing access"))?;
         ensure!(
             !access.node.is_empty()
                 && !access.volume.is_empty()
                 && access.initialize == binding.wrapped.is_empty(),
-            "invalid request"
+            Denied("invalid request")
         );
         let enrollment = self.approval.lookup(access).await?;
         let challenge = attestation::challenge(nonce, binding);
-        attestation::verify(&proof, &challenge, &enrollment)?;
+        attestation::verify(&proof, &challenge, &enrollment)
+            .context(Denied("attestation failed"))?;
         let recipient = <Kem as KemTrait>::PublicKey::from_bytes(&binding.recipient)
-            .map_err(|_| anyhow::anyhow!("invalid recipient"))?;
+            .map_err(|_| Denied("invalid recipient"))?;
 
         // Bind the HSM envelope to the blob, not a caller-supplied label in
         // the LUKS token. Copying a token cannot change its authorization.
@@ -169,7 +203,7 @@ impl Broker {
             let payload = self.vault.unwrap(&binding.wrapped).await?;
             ensure!(
                 payload.len() == 64 && &payload[..32] == id.as_ref(),
-                "wrong volume envelope"
+                Denied("wrong volume envelope")
             );
             (payload, binding.wrapped.clone())
         };
@@ -199,6 +233,12 @@ impl KeyBroker for Arc<Broker> {
         &self,
         request: Request<Streaming<Proof>>,
     ) -> Result<Response<Self::ReleaseStream>, Status> {
+        // The RPC returns before the proof arrives, so limit the task, not just the handler.
+        let permit = self
+            .releases
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Status::resource_exhausted("too many active key releases"))?;
         let mut stream = request.into_inner();
         let nonce: [u8; 32] = rand::random();
         let (tx, rx) = mpsc::channel(2);
@@ -210,17 +250,18 @@ impl KeyBroker for Arc<Broker> {
         .map_err(|_| Status::cancelled("stream closed"))?;
         let broker = self.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             let result = timeout(TIMEOUT, async {
-                let proof = stream.message().await?.context("missing quote")?;
+                let proof = stream
+                    .message()
+                    .await
+                    .context(Denied("invalid proof"))?
+                    .context(Denied("missing quote"))?;
                 broker.respond(&nonce, proof).await
             })
             .await;
             let response = match result {
-                Ok(Ok(reply)) => Ok(reply),
-                Ok(Err(e)) => {
-                    tracing::warn!(error = %e, "key release denied");
-                    Err(Status::permission_denied("key release denied"))
-                }
+                Ok(result) => result.map_err(release_status),
                 Err(_) => Err(Status::deadline_exceeded("key release expired")),
             };
             let _ = tx.send(response).await;
@@ -243,9 +284,14 @@ pub async fn serve(args: &BrokerArgs, credential: Arc<dyn TokenCredential>) -> R
         _ => anyhow::bail!("configure exactly one approval provider"),
     };
     let vault = Box::new(vault::Vault::new(&args.key_id, credential).await?);
-    let service = KeyBrokerServer::new(Arc::new(Broker { approval, vault }))
-        .max_decoding_message_size(16 * 1024);
+    let service = KeyBrokerServer::new(Arc::new(Broker {
+        approval,
+        vault,
+        releases: Arc::new(Semaphore::new(MAX_RELEASES)),
+    }))
+    .max_decoding_message_size(16 * 1024);
     Server::builder()
+        .max_concurrent_streams(MAX_STREAMS_PER_CONNECTION)
         .tls_config(ServerTlsConfig::new().identity(identity))?
         .add_service(service)
         .serve(args.listen)

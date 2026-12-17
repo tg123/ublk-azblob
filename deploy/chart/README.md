@@ -11,7 +11,7 @@ A Helm chart for deploying the ublk-azblob CSI driver on Kubernetes. This driver
   - Ubuntu 24.04 (kernel 6.8+) recommended
   - `ublk_drv` kernel module loaded on nodes: `sudo modprobe ublk_drv`
 - **For NBD mode (compatibility):**
-  - Any modern Linux kernel (no special version requirements)
+  - Linux 5.3+ or a backport with `pidfd_open` and `pidfd_send_signal`. The CSI node plugin checks both syscalls at startup for safe device cleanup after restarts.
   - `nbd` kernel module loaded: `sudo modprobe nbd`
   - Standard `nbd-client` tool (usually pre-installed)
 
@@ -229,7 +229,13 @@ directory, not its protection. Protect crash dumps, swap and hibernation too.
 Writable template copies and concurrent shared writes are not supported.
 
 First LUKS format requires the configured storage endpoint, the provisioner's
-encryption marker and an unallocated page blob. If `mkfs` fails, the next
+encryption marker and an unallocated page blob. Newly provisioned encrypted
+blobs get a unique cache generation, so deleting and recreating a blob at the
+same path does not replay the previous volume's dirty pages. Before formatting,
+the node flushes the wrapped secret and planned LUKS UUID to a temporary 4 KiB
+record at the start of the unused data area. If token import is interrupted,
+the node verifies the UUID and passphrase before restoring the token. It clears
+the record before creating the filesystem. If `mkfs` fails, the next
 writable publish can retry it only while the token marks initialization pending.
 The node clears that flag before the first mount. Back up the LUKS header only
 after that mount succeeds. The node never reformats an existing LUKS header or
@@ -242,7 +248,9 @@ The node journals device ownership in `.ublk-recovery` beside the CSI socket
 on the driver-specific hostPath. Keep this directory private and persistent
 across plugin restarts. It contains no keys. Startup resumes interrupted
 cleanup; if a mount or mapper is busy, the next publish or unpublish retries
-cleanup before reusing the volume.
+cleanup before reusing the volume. A child waits for the journal entry before
+acquiring a lease. Operations on different volumes can proceed concurrently
+except during device discovery.
 
 ### Azure I/O Gateway
 

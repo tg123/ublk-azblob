@@ -55,6 +55,16 @@ struct OperationResult {
     value: String,
 }
 
+fn check_response(action: &str, response: reqwest::Response) -> Result<reqwest::Response> {
+    // A malformed client envelope is a rejection, not a retryable vault outage.
+    if action == "unwrapkey" && response.status() == reqwest::StatusCode::BAD_REQUEST {
+        return response
+            .error_for_status()
+            .context(super::Denied("invalid wrapped key"));
+    }
+    Ok(response.error_for_status()?)
+}
+
 impl Vault {
     pub(super) async fn new(key: &str, credential: Arc<dyn TokenCredential>) -> Result<Self> {
         let vault = Self {
@@ -99,14 +109,8 @@ impl Vault {
             .client
             .post(format!("{}/{action}?api-version=7.4", self.key))
             .json(&serde_json::json!({"alg":"RSA-OAEP-256", "value":value.as_str()}));
-        let result: OperationResult = self
-            .authorize(request)
-            .await?
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
+        let response = self.authorize(request).await?.send().await?;
+        let result: OperationResult = check_response(action, response)?.json().await?;
         let encoded = Zeroizing::new(result.value);
         Ok(Zeroizing::new(URL_SAFE_NO_PAD.decode(encoded.as_bytes())?))
     }
@@ -126,6 +130,21 @@ impl super::Wrapper for Vault {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vault_outages_are_not_enrollment_failures() {
+        use tonic::{codegen::http::Response, Code};
+
+        for (status, expected) in [
+            (400, Code::PermissionDenied),
+            (429, Code::Unavailable),
+            (503, Code::Unavailable),
+        ] {
+            let response = Response::builder().status(status).body("").unwrap();
+            let error = check_response("unwrapkey", response.into()).unwrap_err();
+            assert_eq!(super::super::release_status(error).code(), expected);
+        }
+    }
 
     #[test]
     fn only_versioned_azure_keys_receive_tokens() {

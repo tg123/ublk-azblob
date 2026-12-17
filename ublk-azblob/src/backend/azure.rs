@@ -233,6 +233,16 @@ pub struct AzurePageBlobBackend {
 }
 
 impl AzurePageBlobBackend {
+    /// Read under the writer lease before opening the cache. A blob name can
+    /// be reused, and an ETag change alone never invalidates dirty pages.
+    pub(crate) async fn cache_generation(&self) -> anyhow::Result<Option<azure_core::Uuid>> {
+        let metadata = self.blob_client()?.get_properties(None).await?.metadata()?;
+        metadata
+            .get("ublk_generation")
+            .map(|id| id.parse().context("invalid provisioning generation"))
+            .transpose()
+    }
+
     /// Construct a backend from an already-configured `BlobContainerClient`
     /// and a target blob name.
     ///
@@ -611,15 +621,38 @@ fn read_page_bound(xml: &mut Reader<&[u8]>, name: &str) -> anyhow::Result<u64> {
 
 impl AzurePageBlobBackend {
     #[cfg(feature = "csi")]
-    pub(crate) async fn verify_luks_initialization(&self) -> anyhow::Result<()> {
+    pub(crate) async fn verify_luks_initialization(
+        &self,
+        preparation: Option<(u64, u64)>,
+    ) -> anyhow::Result<()> {
         let props = self.blob_client()?.get_properties(None).await?;
-        if props.metadata()?.get("ublk_encryption").map(String::as_str) != Some("luks2")
-            || !self
-                .list_page_ranges()
-                .await?
-                .is_some_and(|ranges| ranges.is_empty())
-        {
-            bail!("LUKS initialization requires a new encrypted PVC with no allocated pages");
+        if props.metadata()?.get("ublk_encryption").map(String::as_str) != Some("luks2") {
+            bail!("missing encrypted PVC marker");
+        }
+        let ranges = self
+            .list_page_ranges()
+            .await?
+            .context("cannot verify allocated pages")?;
+        for (offset, len) in ranges {
+            let Some((start, end)) = preparation else {
+                bail!("LUKS initialization requires a new encrypted PVC with no allocated pages");
+            };
+            // Write-back can allocate a larger page than the recovery record.
+            // Only zero padding around that record may be ignored on retry.
+            let limit = offset + len;
+            if limit <= start || offset >= end {
+                bail!("data outside the LUKS preparation record");
+            }
+            for (mut pos, stop) in [(offset, start), (end, limit)] {
+                while pos < stop {
+                    let bytes = (stop - pos).min(4 << 20);
+                    let padding = self.read(pos, bytes).await?;
+                    if padding.len() != bytes as usize || padding.iter().any(|b| *b != 0) {
+                        bail!("nonzero data outside the LUKS preparation record");
+                    }
+                    pos += bytes;
+                }
+            }
         }
         Ok(())
     }
@@ -680,8 +713,16 @@ impl AzurePageBlobBackend {
         let opts = PageBlobClientCreateOptions {
             lease_id: self.lease_id(),
             if_none_match: Some("*".into()),
-            metadata: encrypted
-                .then(|| [("ublk_encryption".to_string(), "luks2".to_string())].into()),
+            metadata: encrypted.then(|| {
+                [
+                    ("ublk_encryption".to_string(), "luks2".to_string()),
+                    (
+                        "ublk_generation".to_string(),
+                        azure_core::Uuid::new_v4().to_string(),
+                    ),
+                ]
+                .into()
+            }),
             ..Default::default()
         };
         page_client
@@ -1016,12 +1057,25 @@ mod tests {
             .with_page_list(auth::build_pipeline(&auth)?);
         let size = 64 << 20;
         blob.provision(size, true).await?;
+        let generation = blob.cache_generation().await?.unwrap();
         blob.provision(size, true).await?;
+        assert_eq!(blob.cache_generation().await?, Some(generation));
         assert!(blob.provision(size, false).await.is_err());
-        blob.verify_luks_initialization().await?;
+        blob.verify_luks_initialization(None).await?;
+        blob.write(0, bytes::Bytes::from(vec![0; 4096])).await?;
+        blob.verify_luks_initialization(Some((512, 1024))).await?;
+        blob.write(1024, bytes::Bytes::from(vec![42; 512])).await?;
+        assert!(blob
+            .verify_luks_initialization(Some((512, 1024)))
+            .await
+            .is_err());
         blob.write(size - 512, bytes::Bytes::from(vec![42; 512]))
             .await?;
-        assert!(blob.verify_luks_initialization().await.is_err());
+        assert!(blob.verify_luks_initialization(None).await.is_err());
+        blob.delete().await?;
+        blob.provision(size, true).await?;
+        assert_ne!(blob.cache_generation().await?.unwrap(), generation);
+        blob.verify_luks_initialization(None).await?;
         blob.delete().await?;
         Ok(())
     }
