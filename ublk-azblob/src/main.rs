@@ -23,6 +23,8 @@ mod bloburl;
 mod coordination;
 #[cfg(feature = "csi")]
 mod csi;
+#[cfg(feature = "csi")]
+mod keys;
 mod nbd_target;
 mod ublk_target;
 
@@ -31,7 +33,7 @@ use auth::{AuthConfig, UserAssignedIdentity};
 use backend::{
     azure::AzurePageBlobBackend,
     buffered::{BufferedBackend, BufferedConfig},
-    file::{FileCacheBackend, FileCacheConfig},
+    file::{CacheWriter, FileCacheBackend, FileCacheConfig},
     BlobBackend,
 };
 use clap::{Parser, Subcommand};
@@ -174,6 +176,11 @@ struct Cli {
 enum Command {
     /// Provision a new page blob and start the ublk device.
     Run {
+        /// Only a CSI-spawned device waits for its durable journal entry.
+        #[cfg(feature = "csi")]
+        #[arg(long, hide = true)]
+        csi_wait_for_journal: bool,
+
         /// Device size in bytes (must be a multiple of 512).
         #[arg(long, env = "UBLK_DEV_SIZE")]
         size: u64,
@@ -286,7 +293,7 @@ enum Command {
         /// write-back buffer and Azure, forming a multi-level cache
         /// (memory → local disk → blob).  Cached pages — including unflushed
         /// *dirty* pages — survive a restart: on startup the cache is recovered
-        /// from disk and any recovered dirty pages are flushed to the blob.
+        /// from disk; dirty replay requires a lease and a matching blob ETag.
         #[arg(long, env = "UBLK_CACHE_DIR")]
         cache_dir: Option<PathBuf>,
 
@@ -486,6 +493,10 @@ enum Command {
         size: u64,
     },
 
+    /// Release LUKS unlock secrets to approved TPMs using Azure HSM keys.
+    #[cfg(feature = "csi")]
+    KeyBroker(keys::BrokerArgs),
+
     /// Run the Kubernetes CSI driver (Container Storage Interface gRPC server).
     ///
     /// Lets a Kubernetes PersistentVolumeClaim be backed by an Azure Page Blob
@@ -554,6 +565,13 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let cli = Cli::parse();
+    // Tonic and the Azure client enable different rustls providers.
+    #[cfg(feature = "csi")]
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        rustls::crypto::ring::default_provider()
+            .install_default()
+            .map_err(|_| anyhow::anyhow!("install TLS provider"))?;
+    }
 
     // Initialize the process-wide Azure I/O gateway before any backend is built,
     // so every download/upload funnels through its bandwidth, concurrency and
@@ -590,7 +608,15 @@ async fn main() -> anyhow::Result<()> {
     }
 
     match cli.command {
+        #[cfg(feature = "csi")]
+        Command::KeyBroker(ref args) => {
+            let identity = auth::build_token_credential(&build_auth(&cli, "", None)?)?
+                .context("key-broker requires Entra authentication; use --msi in Azure")?;
+            keys::serve(args, identity).await?;
+        }
         Command::Run {
+            #[cfg(feature = "csi")]
+            csi_wait_for_journal,
             size,
             create,
             nr_queues,
@@ -621,6 +647,10 @@ async fn main() -> anyhow::Result<()> {
             flush_concurrency,
             ref nbd,
         } => {
+            #[cfg(feature = "csi")]
+            let shutdown_receipt = csi_wait_for_journal
+                .then(|| csi::mount::wait_for_journal(std::io::stdin().lock()))
+                .transpose()?;
             let loc = cli.location()?;
             let auth = build_auth(&cli, &loc.account, loc.sas.as_deref())?;
             // Read-only is derived solely from selecting a snapshot: a snapshot
@@ -651,6 +681,26 @@ async fn main() -> anyhow::Result<()> {
 
             let actual_size = azure_backend.size().await.context("get blob size")?;
             info!(size = actual_size, "blob ready");
+            let cache_name = cache_instance
+                .as_ref()
+                .map(|s| sanitize_cache_component(s))
+                .unwrap_or_else(|| cache_file_name(&loc.container, &loc.blob));
+            let generation = if cache_dir.is_some() && !read_only {
+                azure_backend.cache_generation().await?
+            } else {
+                None
+            };
+            let cache_name = match generation {
+                Some(id) => format!("{cache_name}-{id}"),
+                None => cache_name,
+            };
+            // Hold exclusive ownership until the device and lease are gone.
+            let writer = cache_dir
+                .as_deref()
+                .filter(|_| !read_only)
+                .map(|dir| CacheWriter::lock(dir, &cache_name, lease_duration_secs))
+                .transpose()?;
+            let previous = writer.as_ref().and_then(CacheWriter::previous);
 
             // Acquire the blob lock (and, with --coordination, the cluster
             // lease) before mounting, after the blob exists so its lease can be
@@ -669,154 +719,162 @@ async fn main() -> anyhow::Result<()> {
                         lease_namespace.clone(),
                         lease_name.clone(),
                         lease_holder.clone(),
+                        previous.clone(),
                     )
                     .await
                     .context("acquire blob lock")?,
                 )
             };
 
-            // Once the blob lease is held, every write/clear must carry the
-            // matching `x-ms-lease-id` or Azure rejects it with HTTP 412. Hand
-            // the lease id to the data-path backend before any I/O is served.
-            if let Some(g) = &guard {
-                azure_backend.set_lease_id(Some(g.lease_id().to_string()));
-            }
-            let backend: Arc<dyn BlobBackend> = azure_backend;
+            let mut active_cache = None;
+            let resumed = guard
+                .as_ref()
+                .is_some_and(|g| previous.as_deref() == Some(g.lease_id()));
+            // Capture setup errors as well as target failures so clean exits
+            // take the same explicit release path.
+            let result: anyhow::Result<()> = async {
+                // Once the blob lease is held, every write/clear must carry the
+                // matching `x-ms-lease-id` or Azure rejects it with HTTP 412. Hand
+                // the lease id to the data-path backend before any I/O is served.
+                if let Some(g) = &guard {
+                    azure_backend.set_lease_id(Some(g.lease_id().to_string()));
+                }
+                if writer.is_some() {
+                    anyhow::ensure!(
+                        generation == azure_backend.cache_generation().await?,
+                        "backing blob was reprovisioned during lease acquisition"
+                    );
+                }
+                let backend: Arc<dyn BlobBackend> = azure_backend;
 
-            // Optional local-disk cache layer (memory → local disk → blob).
-            let backend: Arc<dyn BlobBackend> = if let Some(dir) = cache_dir.clone() {
-                // Default the blob identity and per-instance name to the
-                // container/blob.
-                let default_name = cache_file_name(&loc.container, &loc.blob);
-                let blob_identity = cache_blob_identity
-                    .clone()
-                    .map(|s| sanitize_cache_component(&s))
-                    .unwrap_or_else(|| default_name.clone());
-                let name = cache_instance
-                    .clone()
-                    .map(|s| sanitize_cache_component(&s))
-                    .unwrap_or_else(|| default_name.clone());
-                // Cross-process page sharing is forced OFF in the shipped binary
-                // for now: a snapshot read cache and a pre-upload write cache are
-                // both single-owner, so the cache never publishes to or reads
-                // from peers. The `.cache-index` sharing machinery (including the
-                // copy-on-write write path) is fully implemented but gated off
-                // here; `--cache-share-pages` is accepted but ignored, pending
-                // further correctness review before it is re-enabled.
-                if cache_share_pages {
-                    warn!(
-                        "--cache-share-pages is currently disabled (single-process cache only); ignoring"
-                    );
-                }
-                let share_pages = false;
-                info!(
-                    cache_dir = %dir.display(),
-                    cache_page_size,
-                    cache_max_bytes,
-                    cache_share_pages = share_pages,
-                    blob_identity = %blob_identity,
-                    name = %name,
-                    "local-disk cache enabled"
-                );
-                // The backing blob's ETag is the cache's validity token: if it
-                // is unchanged since the cache last wrote the blob, the locally
-                // cached clean pages are still valid and reused across this
-                // restart (read-write, not just immutable snapshots).  A read
-                // failure just disables validation for this start.
-                let current_etag = backend.etag().await.unwrap_or_else(|err| {
-                    warn!(%err, "failed to read backing blob etag; cache validation disabled this start");
-                    None
-                });
-                let (cache, recovered_dirty) = FileCacheBackend::open(
-                    backend,
-                    FileCacheConfig {
-                        dir,
-                        name,
-                        page_size: cache_page_size,
-                        max_bytes: cache_max_bytes,
-                        blob_identity,
-                        share_pages,
-                    },
-                    actual_size,
-                    current_etag,
-                )
-                .context("open local-disk cache")?;
-                let cache: Arc<dyn BlobBackend> = Arc::new(cache);
-                // Recovered dirty pages (written before a previous restart but
-                // never flushed) are pushed to the blob now that we are back up.
-                if recovered_dirty > 0 {
-                    info!(
-                        recovered_dirty,
-                        "flushing recovered dirty cache pages to blob"
-                    );
-                    cache
-                        .flush()
-                        .await
-                        .context("flush recovered dirty cache pages")?;
-                }
-                // Optional background cache warm-up: prefetch the blob into the
-                // cache (concurrently) so reads are served locally. Spawned
-                // detached so the device comes online immediately. (Sharing is
-                // disabled, so warm-up populates only this process's own cache.)
-                if cache_warmup {
-                    let limit = if cache_warmup_bytes > 0 {
-                        cache_warmup_bytes
-                    } else if cache_max_bytes > 0 {
-                        cache_max_bytes
-                    } else {
-                        actual_size
+                // Optional local-disk cache layer (memory → local disk → blob).
+                let backend: Arc<dyn BlobBackend> = if let Some(dir) = cache_dir.clone() {
+                    // Default the blob identity and per-instance name to the
+                    // container/blob.
+                    let default_name = cache_file_name(&loc.container, &loc.blob);
+                    let blob_identity = cache_blob_identity
+                        .clone()
+                        .map(|s| sanitize_cache_component(&s))
+                        .unwrap_or_else(|| default_name.clone());
+                    let name = cache_name;
+                    // Cross-process page sharing is forced OFF in the shipped binary
+                    // for now: a snapshot read cache and a pre-upload write cache are
+                    // both single-owner, so the cache never publishes to or reads
+                    // from peers. The `.cache-index` sharing machinery (including the
+                    // copy-on-write write path) is fully implemented but gated off
+                    // here; `--cache-share-pages` is accepted but ignored, pending
+                    // further correctness review before it is re-enabled.
+                    if cache_share_pages {
+                        warn!(
+                            "--cache-share-pages is currently disabled (single-process cache only); ignoring"
+                        );
                     }
-                    .min(actual_size);
-                    let warm_backend = cache.clone();
-                    let conc = if cache_warmup_concurrency == 0 {
+                    let share_pages = false;
+                    info!(
+                        cache_dir = %dir.display(),
+                        cache_page_size,
+                        cache_max_bytes,
+                        cache_share_pages = share_pages,
+                        blob_identity = %blob_identity,
+                        name = %name,
+                        "local-disk cache enabled"
+                    );
+                    // The backing blob's ETag is the cache's validity token: if it
+                    // is unchanged since the cache last wrote the blob, the locally
+                    // cached clean pages are still valid and reused across this
+                    // restart (read-write, not just immutable snapshots). Do not
+                    // open an unvalidated cache when the service is unavailable.
+                    let current_etag = backend
+                        .etag()
+                        .await?
+                        .context("missing blob ETag for cache recovery")?;
+                    let (cache, recovered_dirty) = FileCacheBackend::open(
+                        backend,
+                        FileCacheConfig {
+                            dir,
+                            name,
+                            page_size: cache_page_size,
+                            max_bytes: cache_max_bytes,
+                            blob_identity,
+                            share_pages,
+                        },
+                        actual_size,
+                        Some(current_etag),
+                        resumed,
+                    )
+                    .context("open local-disk cache")?;
+                    let cache = Arc::new(cache);
+                    active_cache = Some(cache.clone());
+                    if let (Some(writer), Some(guard)) = (&writer, &guard) {
+                        writer.checkpoint(guard.lease_id())?;
+                    }
+                    // Recovered dirty pages (written before a previous restart but
+                    // never flushed) are pushed to the blob now that we are back up.
+                    if recovered_dirty > 0 {
+                        anyhow::ensure!(
+                            guard.is_some(),
+                            "dirty cache recovery requires the blob lease"
+                        );
+                        info!(
+                            recovered_dirty,
+                            "flushing recovered dirty cache pages to blob"
+                        );
+                        cache
+                            .flush()
+                            .await
+                            .context("flush recovered dirty cache pages")?;
+                    }
+                    // Optional background cache warm-up: prefetch the blob into the
+                    // cache (concurrently) so reads are served locally. Spawned
+                    // detached so the device comes online immediately. (Sharing is
+                    // disabled, so warm-up populates only this process's own cache.)
+                    if cache_warmup {
+                        let limit = if cache_warmup_bytes > 0 {
+                            cache_warmup_bytes
+                        } else if cache_max_bytes > 0 {
+                            cache_max_bytes
+                        } else {
+                            actual_size
+                        }
+                        .min(actual_size);
+                        let warm_backend = cache.clone();
+                        let conc = if cache_warmup_concurrency == 0 {
+                            crate::backend::cpu_count()
+                        } else {
+                            cache_warmup_concurrency
+                        };
+                        info!(
+                            warmup_limit_bytes = limit,
+                            warmup_concurrency = conc,
+                            "cache warm-up started (background)"
+                        );
+                        tokio::spawn(async move {
+                            warm_backend
+                                .warmup(actual_size, cache_page_size, limit, conc)
+                                .await;
+                        });
+                    }
+                    cache
+                } else {
+                    if cache_warmup {
+                        warn!("--cache-warmup ignored: requires --cache-dir");
+                    }
+                    backend
+                };
+
+                // Wrap with write-back buffer if page_size > 0.  The buffer only
+                // serves to batch writes, so it is skipped entirely in read-only
+                // mode where no writes ever reach the backend.
+                let backend: Arc<dyn BlobBackend> = if read_only {
+                    info!("write-through mode (read-only)");
+                    backend
+                } else if page_size > 0 {
+                    let flush_concurrency = if flush_concurrency == 0 {
                         crate::backend::cpu_count()
                     } else {
-                        cache_warmup_concurrency
+                        flush_concurrency
                     };
                     info!(
-                        warmup_limit_bytes = limit,
-                        warmup_concurrency = conc,
-                        "cache warm-up started (background)"
-                    );
-                    tokio::spawn(async move {
-                        warm_backend
-                            .warmup(actual_size, cache_page_size, limit, conc)
-                            .await;
-                    });
-                }
-                cache
-            } else {
-                if cache_warmup {
-                    warn!("--cache-warmup ignored: requires --cache-dir");
-                }
-                backend
-            };
-
-            // Wrap with write-back buffer if page_size > 0.  The buffer only
-            // serves to batch writes, so it is skipped entirely in read-only
-            // mode where no writes ever reach the backend.
-            let backend: Arc<dyn BlobBackend> = if read_only {
-                info!("write-through mode (read-only)");
-                backend
-            } else if page_size > 0 {
-                let flush_concurrency = if flush_concurrency == 0 {
-                    crate::backend::cpu_count()
-                } else {
-                    flush_concurrency
-                };
-                info!(
-                    page_size,
-                    max_dirty_pages,
-                    max_cached_pages,
-                    idle_flush_secs,
-                    force_flush_timeout_secs,
-                    flush_io_timeout_secs,
-                    flush_concurrency,
-                    "write-back buffer enabled"
-                );
-                BufferedBackend::new(
-                    backend,
-                    BufferedConfig {
                         page_size,
                         max_dirty_pages,
                         max_cached_pages,
@@ -824,38 +882,74 @@ async fn main() -> anyhow::Result<()> {
                         force_flush_timeout_secs,
                         flush_io_timeout_secs,
                         flush_concurrency,
-                    },
-                )
-                .context("configure write-back buffer")?
-            } else {
-                info!("write-through mode (no buffering)");
-                backend
-            };
+                        "write-back buffer enabled"
+                    );
+                    BufferedBackend::new(
+                        backend,
+                        BufferedConfig {
+                            page_size,
+                            max_dirty_pages,
+                            max_cached_pages,
+                            idle_flush_secs,
+                            force_flush_timeout_secs,
+                            flush_io_timeout_secs,
+                            flush_concurrency,
+                        },
+                    )
+                    .context("configure write-back buffer")?
+                } else {
+                    info!("write-through mode (no buffering)");
+                    backend
+                };
 
-            let cfg = ublk_target::UblkConfig {
-                block_size: 512,
-                dev_size: actual_size,
-                nr_queues,
-                queue_depth,
-                id,
-                read_only,
-            };
-            let result = if let Some(addr) = nbd {
-                info!(addr = %addr, "starting NBD compatibility server");
-                nbd_target::run_nbd_target(backend, addr, actual_size, read_only)
-                    .await
-                    .context("nbd target")
-            } else {
-                ublk_target::run_ublk_target(backend, cfg)
-                    .await
-                    .context("ublk target")
-            };
+                let cfg = ublk_target::UblkConfig {
+                    block_size: 512,
+                    dev_size: actual_size,
+                    nr_queues,
+                    queue_depth,
+                    id,
+                    read_only,
+                };
+                if let Some(addr) = nbd {
+                    info!(addr = %addr, "starting NBD compatibility server");
+                    nbd_target::run_nbd_target(backend, addr, actual_size, read_only)
+                        .await
+                        .context("nbd target")
+                } else {
+                    ublk_target::run_ublk_target(backend, cfg)
+                        .await
+                        .context("ublk target")
+                }
+            }.await;
 
+            #[cfg(feature = "csi")]
+            if let (Err(_), Some(receipt)) = (&result, &shutdown_receipt) {
+                if let Err(error) = receipt.failed() {
+                    warn!(%error, "could not record failed CSI device shutdown");
+                }
+            }
+            if result.is_err() && writer.is_some() {
+                // If a resumed cache could not even be opened, we cannot
+                // rule out interrupted uploads from its previous session.
+                let pending = match active_cache {
+                    Some(cache) => cache.needs_recovery().await,
+                    None => resumed,
+                };
+                if pending {
+                    return result;
+                }
+            }
             // Release the leases so another node can take over immediately.
             if let Some(guard) = guard {
                 guard.release().await;
             }
             result?;
+            #[cfg(feature = "csi")]
+            if let Some(receipt) = shutdown_receipt {
+                receipt
+                    .complete()
+                    .context("confirm successful CSI device shutdown")?;
+            }
         }
 
         Command::Test { size } => {
@@ -1126,6 +1220,7 @@ async fn acquire_lock(
     lease_namespace: Option<String>,
     lease_name: Option<String>,
     lease_holder: Option<String>,
+    previous: Option<String>,
 ) -> anyhow::Result<coordination::CoordinationGuard> {
     use coordination::{CoordinationConfig, Coordinator};
     use std::time::Duration;
@@ -1133,10 +1228,9 @@ async fn acquire_lock(
     let blob = loc.blob.clone();
     let container_client = auth::build_container_client(&loc.endpoint, &loc.container, auth)
         .context("build container client for blob lock")?;
-    let blob_lock = Arc::new(backend::azure::AzureBlobLock::new(
-        container_client,
-        blob.clone(),
-    ));
+    let blob_lock = Arc::new(
+        backend::azure::AzureBlobLock::new(container_client, blob.clone()).with_previous(previous),
+    );
 
     let holder = lease_holder
         .filter(|h| !h.is_empty())

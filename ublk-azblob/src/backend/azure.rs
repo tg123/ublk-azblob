@@ -14,15 +14,18 @@ use azure_core::http::{Context, Method, Pipeline, Request, Url};
 use azure_storage_blob::{
     models::{
         BlobClientAcquireLeaseResultHeaders, BlobClientDownloadOptions,
-        BlobClientGetPropertiesResultHeaders, HttpRange, PageBlobClientClearPagesOptions,
-        PageBlobClientClearPagesResultHeaders, PageBlobClientCreateOptions,
+        BlobClientGetPropertiesOptions, BlobClientGetPropertiesResultHeaders, HttpRange,
+        PageBlobClientClearPagesOptions, PageBlobClientCreateOptions,
         PageBlobClientUploadPagesFromUrlOptions, PageBlobClientUploadPagesOptions,
-        PageBlobClientUploadPagesResultHeaders,
     },
     BlobClient, BlobContainerClient,
 };
 use bytes::Bytes;
 use futures::stream::{StreamExt as _, TryStreamExt as _};
+use quick_xml::{
+    events::{BytesStart, Event},
+    Reader,
+};
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::RwLock;
@@ -212,15 +215,6 @@ pub struct AzurePageBlobBackend {
     /// writes/clears/copies (uploads) funnel through, enforcing the per-direction
     /// bandwidth ceiling, concurrency cap and priority scheduling.
     gateway: Arc<AzureIoGateway>,
-    /// ETag returned by the most recent mutating request (Put Page / Clear
-    /// Pages).
-    ///
-    /// Every page-blob write response already carries the blob's new ETag, so we
-    /// cache it here to let [`BlobBackend::etag`] return the post-write validity
-    /// token without a separate `get_properties` round-trip. `None` until the
-    /// first write of this process's lifetime, in which case `etag` falls back
-    /// to `get_properties`.
-    last_etag: RwLock<Option<String>>,
     /// Optional auth-wired pipeline for `Get Page Ranges` (`?comp=pagelist`),
     /// which the typed SDK 1.0 client no longer exposes.  `None` disables the
     /// [`BlobBackend::data_ranges`] sparseness query (callers then assume every
@@ -229,6 +223,16 @@ pub struct AzurePageBlobBackend {
 }
 
 impl AzurePageBlobBackend {
+    /// Read under the writer lease before opening the cache. A blob name can
+    /// be reused, and an ETag change alone never invalidates dirty pages.
+    pub(crate) async fn cache_generation(&self) -> anyhow::Result<Option<azure_core::Uuid>> {
+        let metadata = self.blob_client()?.get_properties(None).await?.metadata()?;
+        metadata
+            .get("ublk_generation")
+            .map(|id| id.parse().context("invalid provisioning generation"))
+            .transpose()
+    }
+
     /// Construct a backend from an already-configured `BlobContainerClient`
     /// and a target blob name.
     ///
@@ -241,7 +245,6 @@ impl AzurePageBlobBackend {
             snapshot: None,
             lease_id: RwLock::new(None),
             gateway: AzureIoGateway::global(),
-            last_etag: RwLock::new(None),
             page_list_pipeline: None,
         }
     }
@@ -290,14 +293,6 @@ impl AzurePageBlobBackend {
     /// Snapshot the current lease id, if any.
     fn lease_id(&self) -> Option<String> {
         self.lease_id.read().unwrap().clone()
-    }
-
-    /// Record the ETag carried by a mutating response so a later [`etag`] call
-    /// can avoid a separate `get_properties` round-trip.
-    ///
-    /// [`etag`]: BlobBackend::etag
-    fn record_etag(&self, etag: Option<String>) {
-        *self.last_etag.write().unwrap() = etag;
     }
 
     /// Server-side copy `total_size` bytes from `source_url` into this page blob
@@ -452,10 +447,6 @@ impl AzurePageBlobBackend {
                 cleared_bytes, total_size, "server-side copy cleared source zero ranges"
             );
         }
-        // The server-side copy mutated the blob via many concurrent requests, so
-        // any previously cached write ETag is now stale; drop it so a later
-        // `etag` call re-reads the authoritative value.
-        self.record_etag(None);
         Ok(())
     }
 
@@ -513,10 +504,10 @@ impl AzurePageBlobBackend {
             let batch = parse_page_ranges(&body).with_context(|| {
                 format!("parse Get Page Ranges body for blob '{}'", self.blob_name)
             })?;
-            ranges.extend(batch);
-            match parse_next_marker(&body) {
-                Some(m) => marker = Some(m),
-                None => break,
+            ranges.extend(batch.ranges);
+            marker = batch.next_marker;
+            if marker.is_none() {
+                break;
             }
         }
         // Batches arrive ordered, but re-sort defensively across pages.
@@ -529,72 +520,122 @@ impl AzurePageBlobBackend {
 /// Kept in sync with the `azure_storage_blob` SDK's default service version.
 const PAGE_LIST_API_VERSION: &str = "2026-04-06";
 
-/// Parse a `Get Page Ranges` XML body into `(offset, len)` data ranges.
-///
-/// The body looks like
-/// `<PageList><PageRange><Start>0</Start><End>511</End></PageRange>...</PageList>`,
-/// where `Start`/`End` are **inclusive** 512-aligned byte offsets.  `ClearRange`
-/// elements (present only in a diff response) are ignored.  Ranges are returned
-/// sorted by offset.
-fn parse_page_ranges(body: &str) -> anyhow::Result<Vec<(u64, u64)>> {
+struct PageList {
+    ranges: Vec<(u64, u64)>,
+    next_marker: Option<String>,
+}
+
+/// An empty result can authorize LUKS initialization. Accept only a complete
+/// full-list response, never a snapshot diff (`ClearRange`) or a partial parse.
+fn parse_page_ranges(body: &str) -> anyhow::Result<PageList> {
+    let mut xml = Reader::from_str(body);
+    xml.config_mut().trim_text(true);
+    xml.config_mut().expand_empty_elements = true;
+    let mut root = xml.read_event()?;
+    if let Event::Decl(decl) = root {
+        decl.version()?;
+        root = xml.read_event()?;
+    }
+    expect_page_tag(root, "PageList")?;
+
     let mut ranges = Vec::new();
-    let mut rest = body;
-    while let Some(open) = rest.find("<PageRange>") {
-        let after = &rest[open + "<PageRange>".len()..];
-        let Some(close) = after.find("</PageRange>") else {
-            bail!("unterminated <PageRange> element in Get Page Ranges response");
+    let mut next_marker = None;
+    loop {
+        let tag = match xml.read_event()? {
+            Event::End(_) => break,
+            Event::Start(tag) if tag.attributes().next().is_none() => tag,
+            _ => bail!("unexpected content in <PageList>"),
         };
-        let segment = &after[..close];
-        let start = extract_tag_u64(segment, "Start").context("missing <Start> in <PageRange>")?;
-        let end = extract_tag_u64(segment, "End").context("missing <End> in <PageRange>")?;
-        if end < start {
-            bail!("invalid page range: End ({end}) < Start ({start})");
+        match tag.name().as_ref() {
+            b"PageRange" => {
+                let start = read_page_bound(&mut xml, "Start")?;
+                let end = read_page_bound(&mut xml, "End")?;
+                let limit = end.checked_add(1).context("page range end overflow")?;
+                if limit <= start || !start.is_multiple_of(512) || !limit.is_multiple_of(512) {
+                    bail!("invalid page range: {start}..={end}");
+                }
+                if !matches!(xml.read_event()?, Event::End(_)) {
+                    bail!("unexpected content in <PageRange>");
+                }
+                ranges.push((start, limit - start));
+            }
+            b"NextMarker" if next_marker.is_none() => {
+                let raw = xml.read_text(tag.name())?;
+                if raw.contains('<') {
+                    bail!("unexpected markup in <NextMarker>");
+                }
+                next_marker = Some(quick_xml::escape::unescape(raw.trim())?.into_owned());
+            }
+            _ => bail!("unexpected element in <PageList>"),
         }
-        ranges.push((start, end - start + 1));
-        rest = &after[close + "</PageRange>".len()..];
+    }
+    if !matches!(xml.read_event()?, Event::Eof) {
+        bail!("trailing content after </PageList>");
     }
     ranges.sort_by_key(|&(start, _)| start);
-    Ok(ranges)
+    Ok(PageList {
+        ranges,
+        next_marker: next_marker.filter(|m| !m.is_empty()),
+    })
 }
 
-/// Extract a non-empty `<NextMarker>` continuation token from a `Get Page
-/// Ranges` response body, if present (an empty `<NextMarker />` means the last
-/// page).
-fn parse_next_marker(body: &str) -> Option<String> {
-    let open = "<NextMarker>";
-    let close = "</NextMarker>";
-    let start = body.find(open)? + open.len();
-    let end = body[start..].find(close)? + start;
-    let marker = body[start..end].trim();
-    if marker.is_empty() {
-        None
-    } else {
-        Some(marker.to_string())
+fn expect_page_tag<'a>(event: Event<'a>, name: &str) -> anyhow::Result<BytesStart<'a>> {
+    if let Event::Start(tag) = event {
+        if tag.name().as_ref() == name.as_bytes() && tag.attributes().next().is_none() {
+            return Ok(tag);
+        }
     }
+    bail!("expected <{name}> in Get Page Ranges response")
 }
 
-/// Extract the unsigned integer value of `<tag>NNN</tag>` from `segment`.
-fn extract_tag_u64(segment: &str, tag: &str) -> anyhow::Result<u64> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let start = segment
-        .find(&open)
-        .with_context(|| format!("missing <{tag}>"))?
-        + open.len();
-    let end = segment[start..]
-        .find(&close)
-        .with_context(|| format!("missing </{tag}>"))?
-        + start;
-    segment[start..end]
+fn read_page_bound(xml: &mut Reader<&[u8]>, name: &str) -> anyhow::Result<u64> {
+    let tag = expect_page_tag(xml.read_event()?, name)?;
+    xml.read_text(tag.name())?
         .trim()
         .parse::<u64>()
-        .with_context(|| format!("parse <{tag}> value"))
+        .with_context(|| format!("parse <{name}> value"))
 }
 
-#[async_trait]
-impl BlobBackend for AzurePageBlobBackend {
+impl AzurePageBlobBackend {
+    #[cfg(feature = "csi")]
+    pub(crate) async fn verify_luks_initialization(
+        &self,
+        preparation: Option<(u64, u64)>,
+    ) -> anyhow::Result<()> {
+        let props = self.blob_client()?.get_properties(None).await?;
+        if props.metadata()?.get("ublk_encryption").map(String::as_str) != Some("luks2") {
+            bail!("missing encrypted PVC marker");
+        }
+        let ranges = self
+            .list_page_ranges()
+            .await?
+            .context("cannot verify allocated pages")?;
+        for (offset, len) in ranges {
+            let Some((start, end)) = preparation else {
+                bail!("LUKS initialization requires a new encrypted PVC with no allocated pages");
+            };
+            // Write-back can allocate a larger page than the recovery record.
+            // Only zero padding around that record may be ignored on retry.
+            let limit = offset + len;
+            if limit <= start || offset >= end {
+                bail!("data outside the LUKS preparation record");
+            }
+            for (mut pos, stop) in [(offset, start), (end, limit)] {
+                while pos < stop {
+                    let bytes = (stop - pos).min(4 << 20);
+                    let padding = self.read(pos, bytes).await?;
+                    if padding.len() != bytes as usize || padding.iter().any(|b| *b != 0) {
+                        bail!("nonzero data outside the LUKS preparation record");
+                    }
+                    pos += bytes;
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[instrument(skip(self), fields(blob = %self.blob_name))]
-    async fn create(&self, size: u64) -> anyhow::Result<()> {
+    pub(crate) async fn provision(&self, size: u64, encrypted: bool) -> anyhow::Result<()> {
         if self.snapshot.is_some() {
             bail!("cannot create: backend targets a read-only blob snapshot");
         }
@@ -620,6 +661,11 @@ impl BlobBackend for AzurePageBlobBackend {
         // matches and fail when it differs, instead of recreating it.
         match blob_client.get_properties(None).await {
             Ok(props) => {
+                let metadata = props.metadata()?;
+                let mode = metadata.get("ublk_encryption").map(String::as_str);
+                if mode != encrypted.then_some("luks2") {
+                    bail!("existing blob has a different encryption mode; refusing to provision");
+                }
                 let existing = props.content_length()?.unwrap_or(0);
                 if existing == size {
                     trace!(size, "page blob already exists with the requested size");
@@ -643,6 +689,17 @@ impl BlobBackend for AzurePageBlobBackend {
         trace!(size, "creating page blob");
         let opts = PageBlobClientCreateOptions {
             lease_id: self.lease_id(),
+            if_none_match: Some("*".into()),
+            metadata: encrypted.then(|| {
+                [
+                    ("ublk_encryption".to_string(), "luks2".to_string()),
+                    (
+                        "ublk_generation".to_string(),
+                        azure_core::Uuid::new_v4().to_string(),
+                    ),
+                ]
+                .into()
+            }),
             ..Default::default()
         };
         page_client
@@ -650,6 +707,13 @@ impl BlobBackend for AzurePageBlobBackend {
             .await
             .with_context(|| format!("create page blob '{}' size={size}", self.blob_name))?;
         Ok(())
+    }
+}
+
+#[async_trait]
+impl BlobBackend for AzurePageBlobBackend {
+    async fn create(&self, size: u64) -> anyhow::Result<()> {
+        self.provision(size, false).await
     }
 
     #[instrument(skip(self), fields(blob = %self.blob_name, offset, len))]
@@ -708,7 +772,7 @@ impl BlobBackend for AzurePageBlobBackend {
         let lease_id = self.lease_id();
         let gateway = self.gateway.clone();
         trace!(offset, len, "uploading pages");
-        let etag = with_retry(retry_config(), "upload_pages", &blob_name, || {
+        with_retry(retry_config(), "upload_pages", &blob_name, || {
             let page_client = page_client.clone();
             let gateway = gateway.clone();
             let content = azure_core::http::RequestContent::from(data.to_vec());
@@ -720,22 +784,16 @@ impl BlobBackend for AzurePageBlobBackend {
                 gateway
                     .upload(class, len, async move {
                         let range = HttpRange::new(offset, len);
-                        let resp = page_client
+                        page_client
                             .upload_pages(content, len, range, Some(opts))
                             .await?;
-                        Ok::<_, azure_core::Error>(
-                            resp.etag().ok().flatten().map(|e| e.to_string()),
-                        )
+                        Ok::<_, azure_core::Error>(())
                     })
                     .await
             }
         })
         .await
         .with_context(|| format!("upload_pages blob '{blob_name}' offset={offset} len={len}"))?;
-        // The Put Page response already carries the blob's new ETag; cache it so
-        // a follow-up flush can read the validity token without an extra
-        // get_properties round-trip.
-        self.record_etag(etag);
         Ok(())
     }
 
@@ -757,7 +815,7 @@ impl BlobBackend for AzurePageBlobBackend {
         let lease_id = self.lease_id();
         let gateway = self.gateway.clone();
         trace!(offset, len, "clearing pages");
-        let etag = with_retry(retry_config(), "clear_pages", &blob_name, || {
+        with_retry(retry_config(), "clear_pages", &blob_name, || {
             let page_client = page_client.clone();
             let gateway = gateway.clone();
             let opts = PageBlobClientClearPagesOptions {
@@ -768,19 +826,14 @@ impl BlobBackend for AzurePageBlobBackend {
                 gateway
                     .upload(class, 0, async move {
                         let range = HttpRange::new(offset, len);
-                        let resp = page_client.clear_pages(range, Some(opts)).await?;
-                        Ok::<_, azure_core::Error>(
-                            resp.etag().ok().flatten().map(|e| e.to_string()),
-                        )
+                        page_client.clear_pages(range, Some(opts)).await?;
+                        Ok::<_, azure_core::Error>(())
                     })
                     .await
             }
         })
         .await
         .with_context(|| format!("clear_pages blob '{blob_name}' offset={offset} len={len}"))?;
-        // Clear Pages also mutates the blob and returns the new ETag; keep the
-        // cached validity token current.
-        self.record_etag(etag);
         Ok(())
     }
 
@@ -825,22 +878,35 @@ impl BlobBackend for AzurePageBlobBackend {
 
     #[instrument(skip(self), fields(blob = %self.blob_name))]
     async fn etag(&self) -> anyhow::Result<Option<String>> {
-        // A prior write/clear in this process already learned the blob's current
-        // ETag from its response, so reuse it instead of issuing a separate
-        // get_properties round-trip on the (latency-bound) flush completion path.
-        if let Some(etag) = self.last_etag.read().unwrap().clone() {
-            return Ok(Some(etag));
-        }
+        // Upload responses can arrive out of commit order. Only checkpoint
+        // the authoritative version, and never a successor's writes.
         let blob_client = self.blob_client()?;
         let props = blob_client
-            .get_properties(None)
+            .get_properties(Some(BlobClientGetPropertiesOptions {
+                lease_id: self.lease_id(),
+                ..Default::default()
+            }))
             .await
             .with_context(|| format!("get_properties for blob '{}'", self.blob_name))?;
-        Ok(props.etag()?.map(|e| e.to_string()))
+        Ok(Some(
+            props.etag()?.context("missing blob ETag")?.to_string(),
+        ))
     }
 }
 
 // ── Blob lease (cluster coordination "blob lock") ─────────────────────────────
+
+/// An ETag probe is metadata-only except when its lease condition failed.
+pub(super) fn lease_conflict(err: &anyhow::Error) -> bool {
+    matches!(
+        err.downcast_ref::<azure_core::Error>()
+            .and_then(|e| e.http_status()),
+        Some(
+            azure_core::http::StatusCode::Conflict
+                | azure_core::http::StatusCode::PreconditionFailed
+        )
+    )
+}
 
 /// Azure blob-lease implementation of [`BlobLock`].
 ///
@@ -859,6 +925,7 @@ impl BlobBackend for AzurePageBlobBackend {
 pub struct AzureBlobLock {
     container: BlobContainerClient,
     blob_name: String,
+    previous: Option<String>,
 }
 
 #[cfg_attr(not(feature = "coordination"), allow(dead_code))]
@@ -869,7 +936,13 @@ impl AzureBlobLock {
         Self {
             container,
             blob_name: blob_name.into(),
+            previous: None,
         }
+    }
+
+    pub fn with_previous(mut self, previous: Option<String>) -> Self {
+        self.previous = previous;
+        self
     }
 
     /// Map an Azure SDK error to a [`LockError`], classifying lease conflicts
@@ -888,6 +961,34 @@ impl BlobLock for AzureBlobLock {
     #[instrument(skip(self), fields(blob = %self.blob_name, duration_secs))]
     async fn acquire(&self, duration_secs: i32) -> Result<String, LockError> {
         let blob_client = self.container.blob_client(&self.blob_name);
+        // Azure permits renewal of an expired lease only if no other lease
+        // or modification intervened. Never join a live writer's lease.
+        if let Some(previous) = &self.previous {
+            let check = BlobClientGetPropertiesOptions {
+                lease_id: Some(previous.clone()),
+                ..Default::default()
+            };
+            match blob_client.get_properties(Some(check)).await {
+                Ok(_) => {
+                    return Err(LockError::Other(anyhow::anyhow!(
+                        "previous cache writer lease is still active; retry after expiry"
+                    )))
+                }
+                Err(e)
+                    if e.http_status()
+                        == Some(azure_core::http::StatusCode::PreconditionFailed) => {}
+                Err(e) => return Err(LockError::Other(e.into())),
+            }
+            // The lease may have just expired. Try renewal before acquiring
+            // a fresh ID; a separate lease-state observation could be stale.
+            match blob_client.renew_lease(previous.clone(), None).await {
+                Ok(_) => return Ok(previous.clone()),
+                Err(e) => match Self::classify(e, "resume cache writer lease") {
+                    LockError::Held => {}
+                    other => return Err(other),
+                },
+            }
+        }
         trace!(duration_secs, "acquiring blob lease");
         let result = blob_client
             .acquire_lease(duration_secs, None)
@@ -947,36 +1048,124 @@ impl BlobLock for AzureBlobLock {
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_tag_u64, parse_next_marker, parse_page_ranges};
+    use super::parse_page_ranges;
+
+    #[cfg(feature = "csi")]
+    fn azurite_blob() -> anyhow::Result<super::AzurePageBlobBackend> {
+        use crate::auth::{self, AuthConfig};
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let port: u16 = std::env::var("UBLK_TEST_AZURITE_PORT")?.parse()?;
+        let auth = AuthConfig::SharedKey {
+            account_name: "ublktest".into(),
+            account_key: std::env::var("UBLK_TEST_AZURITE_KEY")?,
+        };
+        let client = auth::build_container_client(
+            &format!("http://127.0.0.1:{port}/ublktest/"),
+            "encrypted",
+            &auth,
+        )?;
+        Ok(
+            super::AzurePageBlobBackend::new(client, format!("disk-{}", rand::random::<u64>()))
+                .with_page_list(auth::build_pipeline(&auth)?),
+        )
+    }
+
+    #[cfg(feature = "csi")]
+    #[tokio::test]
+    #[ignore = "requires loopback Azurite with UBLK_TEST_AZURITE_PORT and UBLK_TEST_AZURITE_KEY"]
+    async fn expired_cache_lease_only_resumes_without_an_intervening_writer() -> anyhow::Result<()>
+    {
+        use super::{AzureBlobLock, BlobBackend, BlobLock};
+        let blob = azurite_blob()?;
+        blob.provision(4096, true).await?;
+        let lock = AzureBlobLock::new(azurite_blob()?.container, blob.blob_name.clone());
+        let first = lock.acquire(15).await?;
+        blob.set_lease_id(Some(first.clone()));
+        let original = blob.etag().await?;
+        blob.write(0, bytes::Bytes::from(vec![42; 512])).await?;
+        let resume = AzureBlobLock::new(azurite_blob()?.container, blob.blob_name.clone())
+            .with_previous(Some(first.clone()));
+        assert!(
+            resume.acquire(15).await.is_err(),
+            "cannot join a live lease"
+        );
+        tokio::time::sleep(std::time::Duration::from_secs(16)).await;
+        let renewed = resume.acquire(15).await?;
+        assert!(renewed == first, "expected previous lease renewal");
+        assert_ne!(blob.etag().await?, original);
+        lock.release(&renewed).await?;
+        let other = lock.acquire(15).await?;
+        assert!(
+            blob.etag().await.is_err(),
+            "lost writer must not checkpoint a successor's ETag"
+        );
+        lock.release(&other).await?;
+        let next = resume.acquire(15).await?;
+        assert!(next != first);
+        lock.release(&next).await?;
+        blob.delete().await?;
+        Ok(())
+    }
+
+    #[cfg(feature = "csi")]
+    #[tokio::test]
+    #[ignore = "requires loopback Azurite with UBLK_TEST_AZURITE_PORT and UBLK_TEST_AZURITE_KEY"]
+    async fn encrypted_provisioning_requires_unallocated_blob() -> anyhow::Result<()> {
+        use super::BlobBackend;
+        let blob = azurite_blob()?;
+        let size = 64 << 20;
+        blob.provision(size, true).await?;
+        let generation = blob.cache_generation().await?.unwrap();
+        blob.provision(size, true).await?;
+        assert_eq!(blob.cache_generation().await?, Some(generation));
+        assert!(blob.provision(size, false).await.is_err());
+        blob.verify_luks_initialization(None).await?;
+        blob.write(0, bytes::Bytes::from(vec![0; 4096])).await?;
+        blob.verify_luks_initialization(Some((512, 1024))).await?;
+        blob.write(1024, bytes::Bytes::from(vec![42; 512])).await?;
+        assert!(blob
+            .verify_luks_initialization(Some((512, 1024)))
+            .await
+            .is_err());
+        blob.write(size - 512, bytes::Bytes::from(vec![42; 512]))
+            .await?;
+        assert!(blob.verify_luks_initialization(None).await.is_err());
+        blob.delete().await?;
+        blob.provision(size, true).await?;
+        assert_ne!(blob.cache_generation().await?.unwrap(), generation);
+        blob.verify_luks_initialization(None).await?;
+        blob.delete().await?;
+        Ok(())
+    }
 
     #[test]
     fn parse_next_marker_present_and_absent() {
-        // A non-empty marker is returned for continuation.
-        let with = "<PageList><NextMarker>2!abc=</NextMarker></PageList>";
-        assert_eq!(parse_next_marker(with).as_deref(), Some("2!abc="));
-        // An empty (or self-closing) marker means the last page.
+        let with = "<PageList><NextMarker>2!a&amp;bc=</NextMarker></PageList>";
         assert_eq!(
-            parse_next_marker("<PageList><NextMarker></NextMarker></PageList>"),
-            None
+            parse_page_ranges(with).unwrap().next_marker.as_deref(),
+            Some("2!a&bc=")
         );
-        assert_eq!(
-            parse_next_marker("<PageList><NextMarker /></PageList>"),
-            None
-        );
-        assert_eq!(parse_next_marker("<PageList />"), None);
+        for body in [
+            "<PageList><NextMarker></NextMarker></PageList>",
+            "<PageList><NextMarker /></PageList>",
+            "<PageList />",
+        ] {
+            assert_eq!(parse_page_ranges(body).unwrap().next_marker, None);
+        }
     }
 
     #[test]
     fn parse_empty_page_list() {
         let body = r#"<?xml version="1.0" encoding="utf-8"?><PageList />"#;
-        assert!(parse_page_ranges(body).unwrap().is_empty());
+        assert!(parse_page_ranges(body).unwrap().ranges.is_empty());
     }
 
     #[test]
     fn parse_single_range_inclusive_to_len() {
-        let body = "<PageList><PageRange><Start>0</Start><End>511</End></PageRange></PageList>";
+        let body =
+            "<PageList>\n  <PageRange><Start> 0 </Start><End>511</End></PageRange>\n</PageList>";
         // Inclusive [0, 511] => offset 0, len 512.
-        assert_eq!(parse_page_ranges(body).unwrap(), vec![(0, 512)]);
+        assert_eq!(parse_page_ranges(body).unwrap().ranges, vec![(0, 512)]);
     }
 
     #[test]
@@ -986,30 +1175,41 @@ mod tests {
             <PageRange><Start>0</Start><End>511</End></PageRange>\
             </PageList>";
         assert_eq!(
-            parse_page_ranges(body).unwrap(),
+            parse_page_ranges(body).unwrap().ranges,
             vec![(0, 512), (1024, 1024)]
         );
     }
 
     #[test]
-    fn parse_ignores_clear_ranges() {
-        let body = "<PageList>\
-            <PageRange><Start>0</Start><End>511</End></PageRange>\
-            <ClearRange><Start>512</Start><End>1023</End></ClearRange>\
-            </PageList>";
-        assert_eq!(parse_page_ranges(body).unwrap(), vec![(0, 512)]);
+    fn parse_rejects_incomplete_or_unrecognized_page_lists() {
+        for body in [
+            "",
+            "<Error/>",
+            "<PageList>",
+            "<PageList></Other>",
+            "<PageList/><PageList/>",
+            "<PageList/>trailing",
+            "<PageList><Unknown /></PageList>",
+            "<PageList><PageRange attr='1'><Start>512</Start><End>1023</End></PageRange></PageList>",
+            "<PageList><ClearRange><Start>0</Start><End>511</End></ClearRange></PageList>",
+            "<PageList><PageRange><Start>512</Start></PageRange></PageList>",
+            "<PageList><PageRange><Start>0</Start><End>511</End></PageRange>",
+            "<PageList><NextMarker>abc</PageList>",
+            "<PageList><NextMarker/><NextMarker>abc</NextMarker></PageList>",
+            "<PageList><NextMarker><PageRange/></NextMarker></PageList>",
+        ] {
+            assert!(parse_page_ranges(body).is_err(), "{body}");
+        }
     }
 
     #[test]
-    fn parse_rejects_inverted_range() {
-        let body = "<PageList><PageRange><Start>512</Start><End>0</End></PageRange></PageList>";
-        assert!(parse_page_ranges(body).is_err());
-    }
-
-    #[test]
-    fn extract_tag_handles_whitespace() {
-        assert_eq!(extract_tag_u64("<Start> 42 </Start>", "Start").unwrap(), 42);
-        assert!(extract_tag_u64("<Start>42</Start>", "End").is_err());
+    fn parse_rejects_invalid_page_bounds() {
+        for (start, end) in [(512, 0), (1, 511), (0, 510), (0, u64::MAX)] {
+            let body = format!(
+                "<PageList><PageRange><Start>{start}</Start><End>{end}</End></PageRange></PageList>"
+            );
+            assert!(parse_page_ranges(&body).is_err(), "{body}");
+        }
     }
 
     // ── retry classification + backoff behaviour ───────────────────────────

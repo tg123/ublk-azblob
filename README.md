@@ -11,6 +11,8 @@ page blob. Written in Rust on a thin, version-pinned Azure SDK boundary.
 - **Read-only snapshots** — fan one golden image out to many pods, each with its own ephemeral overlay.
 - **Local-disk cache** — hot pages served from local SSD, with optional warm-up.
 - **Single-writer safety** — Azure blob lease, plus an optional Kubernetes lease for take-over.
+- **Optional CSI encryption** — [LUKS2 with TPM-authorized key release](deploy/chart/README.md#encrypted-csi-volumes)
+  from an Azure-hosted broker using Key Vault Premium or Managed HSM. Workers can run outside Azure.
 
 See [Architecture and design](#architecture-and-design) below for the full design.
 
@@ -339,12 +341,22 @@ Because every layer implements `BlobBackend`, they compose into a *multi-level*
 cache — for example `BufferedBackend` (memory) → `FileCacheBackend` (local disk)
 → `AzurePageBlobBackend` (blob).  The local-disk cache persists its `present` /
 `dirty` page bitmaps so that **dirty pages survive a restart**: on startup the
-cache is recovered from disk and any recovered dirty pages are flushed to the
-blob.  Clean pages survive a restart too — including in read-write mode — gated
-by the backing blob's **ETag**: `FileCacheBackend` records the blob ETag (via the
+cache is recovered from disk and dirty pages are flushed only with a blob
+lease and a matching ETag or proven writer continuity. Clean pages survive a restart too, including in
+read-write mode. `FileCacheBackend` records the blob **ETag** (via the
 `BlobBackend::etag` accessor) after each flush and, on reopen, reuses the cached
 clean pages only when the live ETag still matches (proving no external change);
-on a mismatch the stale clean pages are dropped while dirty pages are kept.
+on a mismatch the stale clean pages are dropped. Each flush checkpoints the
+authoritative ETag after all concurrent uploads settle, even on partial failure.
+If only the metadata checkpoint fails, the driver logs the failure and retries
+it on the next flush, even if there is no new data. Data and lease failures
+still fail the flush.
+If a crash interrupted that checkpoint, the driver can recover dirty pages
+by renewing the same expired lease. Azure permits this only if no write or
+other lease intervened. Keep the private `<name>.lease` file with its cache
+and use the same lease duration. If neither the ETag nor lease continuity
+can be verified, startup stops. Preserve the cache for manual reconciliation
+rather than replaying it over a newer writer's data.
 
 A future SDK upgrade only requires modifying `src/backend/azure.rs`.
 

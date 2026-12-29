@@ -1,0 +1,44 @@
+syntax = "proto3";
+package azblob.keys.v1;
+
+// One challenge and one response per stream. No shared nonce store or
+// load-balancer affinity is required across broker replicas.
+service KeyBroker {
+  rpc Release(stream Proof) returns (stream Reply);
+}
+
+message Access {
+  string node = 1;
+  string volume = 2; // account/container/blob, shared with its snapshots
+  bool initialize = 3;
+}
+
+message Binding {
+  Access access = 1;
+  bytes recipient = 2; // ephemeral X25519 public key
+  bytes wrapped = 3;   // empty on initialization
+}
+
+message Proof {
+  Binding binding = 1;
+  bytes quote = 2;
+  bytes signature = 3;
+}
+
+message Reply {
+  bytes nonce = 1; // first message only
+  bytes encapsulated = 2;
+  bytes ciphertext = 3;
+  bytes wrapped = 4;
+}
+
+// Trusted policy service. Return PERMISSION_DENIED for an unapproved tuple.
+// The broker, not the requester, obtains the pinned public key and PCR policy.
+service Approval {
+  rpc Lookup(Access) returns (Enrollment);
+}
+
+message Enrollment {
+  bytes ak_der = 1;     // RSA public key, PKCS#1 DER
+  bytes pcr_digest = 2; // SHA256(PCR0 || PCR2 || PCR4 || PCR7), SHA256 bank
+}

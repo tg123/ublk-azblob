@@ -62,6 +62,12 @@ controller:
 
 # Node DaemonSet configuration
 node:
+  # Used only by StorageClasses with encryption: luks2.
+  encryption:
+    broker: "" # https://broker.example.com:8443
+    caFile: "" # optional mounted PEM file, otherwise public WebPKI roots
+    akHandle: "0x81010002" # persistent TPM2 RSA attestation key
+    requireMemoryEncryption: true # active AMD SME or Intel TME
   # Use NBD (Network Block Device) instead of ublk (for older kernels)
   # When enabled, uses NBD protocol instead of ublk_drv kernel module
   # - Requires nbd kernel module (available in most kernels)
@@ -203,6 +209,8 @@ storageClass:
     # via templateBlobFsType); they are never freshly formatted, so they are not
     # valid here.
     newBlobFsType: ext4
+    # Opt in to TPM-authorized LUKS2 backed by the Azure key broker.
+    # encryption: luks2
 
     # Run fsck before mounting an already-formatted, writable volume.
     #   - "false"/"off" (default): never run fsck

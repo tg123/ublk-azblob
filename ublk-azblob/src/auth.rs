@@ -266,7 +266,9 @@ pub fn build_pipeline(auth: &AuthConfig) -> anyhow::Result<Pipeline> {
 
 /// Build an Entra (Microsoft Entra ID) token credential for `auth`, or `None`
 /// for SharedKey/SAS auth (which don't yield an OAuth token).
-fn build_token_credential(auth: &AuthConfig) -> anyhow::Result<Option<Arc<dyn TokenCredential>>> {
+pub(crate) fn build_token_credential(
+    auth: &AuthConfig,
+) -> anyhow::Result<Option<Arc<dyn TokenCredential>>> {
     let cred: Arc<dyn TokenCredential> = match auth {
         AuthConfig::Msi(user_assigned) => {
             let opts = user_assigned.as_ref().map(|id| {

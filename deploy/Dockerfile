@@ -124,6 +124,7 @@ FROM debian:bookworm-slim
 # - util-linux      : mount / umount / blockdev / fsck
 # - ca-certificates : TLS roots for talking to Azure Storage / the Kubernetes API
 # - nbd-client      : NBD client for NBD mode (compatibility with kernels without ublk_drv)
+# - cryptsetup-bin, tpm2-tools: opt-in encrypted CSI volumes
 # squashfs mounts via the in-kernel driver (no userspace tooling). `zfs` is NOT
 # shipped: mounting it needs the ZFS kernel module (absent from a stock kernel)
 # plus zfsutils-linux, so `templateBlobFsType: zfs` requires a custom runtime image.
@@ -136,6 +137,8 @@ RUN apt-get update && apt-get install -y \
         util-linux \
         ca-certificates \
         nbd-client \
+        cryptsetup-bin \
+        tpm2-tools \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=binary /ublk-azblob /usr/local/bin/ublk-azblob
