@@ -1,0 +1,14 @@
+node:
+  useNbd: false
+  encryption:
+    bitlockerGateway: https://images.example.org:8443
+    bitlockerCaFile: "" # WebPKI roots, or a PEM file mounted into the node plugin
+    akHandle: "0x81010002" # same handle, different TPM key on each worker
+    requireMemoryEncryption: true
+
+additionalStorageClasses:
+  - name: windows-golden
+    parameters:
+      encryption: bitlocker
+      templateBlobFsType: ntfs
+      templateBlobUrl: 'https://acct.blob.core.windows.net/images/windows?snapshot=2026-01-02T03:04:05.0Z'

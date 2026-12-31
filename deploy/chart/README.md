@@ -296,6 +296,9 @@ at the end of the termination grace period.
 
 ### Read-only BitLocker NTFS
 
+See the [two-worker example](../../examples/bitlocker/) for gateway approvals,
+Helm values and a shared PVC with two reader pods.
+
 Use `encryption: bitlocker` for **one shared, immutable NTFS volume**. A
 trusted gateway holds the unlocked mapping. Each worker has a different
 non-exportable TPM attestation key, not a BitLocker password, `.BEK` file or

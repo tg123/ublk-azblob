@@ -1,0 +1,14 @@
+[
+  {
+    "node": "worker-01",
+    "volumes": ["https://acct.blob.core.windows.net/images/windows?snapshot=2026-01-02T03:04:05.0Z"],
+    "ak_der": "WORKER_01_BASE64_PKCS1_DER",
+    "pcr_digest": "WORKER_01_BASE64_PCR_DIGEST"
+  },
+  {
+    "node": "worker-02",
+    "volumes": ["https://acct.blob.core.windows.net/images/windows?snapshot=2026-01-02T03:04:05.0Z"],
+    "ak_der": "WORKER_02_BASE64_PKCS1_DER",
+    "pcr_digest": "WORKER_02_BASE64_PCR_DIGEST"
+  }
+]

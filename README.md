@@ -623,6 +623,7 @@ codebase uses.  Rationale:
 
 - **[deploy/chart/README.md](deploy/chart/README.md)** — Helm chart values.
 - **[examples/quickstart/](examples/quickstart/)** — the Docker Compose demo.
+- **[examples/bitlocker/](examples/bitlocker/)** — two TPM-approved workers sharing one read-only NTFS snapshot.
 
 ## License
 
