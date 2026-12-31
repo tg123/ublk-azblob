@@ -117,13 +117,23 @@ spec:
                   fieldPath: spec.nodeName
             {{- include "ublk-azblob-csi.ioEnv" . | nindent 12 }}
             {{- with .Values.node.encryption }}
-            {{- if .broker }}
-            - name: UBLK_KEY_BROKER
-              value: {{ .broker | quote }}
+            {{- if or .broker .bitlockerGateway }}
             - name: UBLK_TPM_AK
               value: {{ .akHandle | quote }}
             - name: UBLK_REQUIRE_MEMORY_ENCRYPTION
               value: {{ .requireMemoryEncryption | quote }}
+            {{- end }}
+            {{- if .bitlockerGateway }}
+            - name: UBLK_BITLOCKER_GATEWAY
+              value: {{ .bitlockerGateway | quote }}
+            {{- if .bitlockerCaFile }}
+            - name: UBLK_BITLOCKER_CA
+              value: {{ .bitlockerCaFile | quote }}
+            {{- end }}
+            {{- end }}
+            {{- if .broker }}
+            - name: UBLK_KEY_BROKER
+              value: {{ .broker | quote }}
             {{- if .caFile }}
             - name: UBLK_KEY_BROKER_CA
               value: {{ .caFile | quote }}

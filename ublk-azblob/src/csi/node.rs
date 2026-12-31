@@ -112,7 +112,7 @@ impl NodeService {
         let blob_url = child_blob_url(&endpoint, &account, &container, &blob, snapshot.as_deref());
         // The child reparses this URL, while first-format checks use the
         // original names. Never attach a different disk from the one checked.
-        if encryption::enabled(ctx)? {
+        if encryption::mode(ctx)? == encryption::Mode::Luks2 {
             let resolved = crate::bloburl::parse_blob_url(&blob_url)?;
             anyhow::ensure!(
                 resolved.account == account
@@ -276,9 +276,37 @@ impl Node for NodeService {
             return Err(Status::invalid_argument("target path is required"));
         }
 
-        let encrypted = encryption::enabled(&req.volume_context)
+        let mode = encryption::mode(&req.volume_context)
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
-        let broker_volume = if encrypted {
+        let bitlocker = mode == encryption::Mode::BitLocker;
+        let luks = mode == encryption::Mode::Luks2;
+        if bitlocker != req.volume_id.starts_with(encryption::BITLOCKER_PREFIX) {
+            return Err(Status::invalid_argument(
+                "BitLocker volume handle and encryption mode disagree",
+            ));
+        }
+        if bitlocker {
+            encryption::bitlocker_capabilities(req.volume_capability.as_slice())
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            let pv = req
+                .volume_context
+                .get("snapshotPv")
+                .map(String::as_str)
+                .unwrap_or("");
+            let (expected, _) = encryption::bitlocker_snapshot(&req.volume_context, pv)
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            if expected != req.volume_id || self.node_id.is_empty() {
+                return Err(Status::invalid_argument(
+                    "invalid BitLocker snapshot or node identity",
+                ));
+            }
+            if self.config.use_nbd {
+                return Err(Status::failed_precondition(
+                    "BitLocker requires ublk, not NBD",
+                ));
+            }
+        }
+        let broker_volume = if luks {
             super::publish_backing_id(&req.volume_id, &req.volume_context)
                 .map_err(|e| Status::invalid_argument(e.to_string()))?
         } else if super::snapshot_handle(&req.volume_id) {
@@ -288,16 +316,6 @@ impl Node for NodeService {
         } else {
             String::new()
         };
-        // Move the per-volume guard into the blocking task so cancellation
-        // cannot let a retry race the rest of this publish.
-        let mut volume = self.volumes.lock(&req.volume_id, &req.target_path).await;
-        if volume
-            .published(encrypted)
-            .map_err(|e| Status::failed_precondition(e.to_string()))?
-        {
-            return Ok(Response::new(NodePublishVolumeResponse {}));
-        }
-
         // Resolve filesystem type and mount flags. The controller forwards the
         // StorageClass `newBlobFsType` (fresh blob) and, when provisioning from a
         // golden-image template, `templateBlobFsType` (the template's existing
@@ -321,7 +339,7 @@ impl Node for NodeService {
                 req.volume_context.get("fsType").filter(|s| !s.is_empty())
             })
             .cloned()
-            .unwrap_or_else(|| DEFAULT_FS_TYPE.to_string());
+            .unwrap_or_else(|| if bitlocker { "ntfs" } else { DEFAULT_FS_TYPE }.to_string());
         let mut mount_flags: Vec<String> = Vec::new();
         if let Some(cap) = &req.volume_capability {
             match &cap.access_type {
@@ -363,9 +381,31 @@ impl Node for NodeService {
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
 
-        let mut env = self
-            .child_env(&req.volume_context, &req.secrets, &req.volume_id)
-            .map_err(|e| Status::invalid_argument(format!("{e:#}")))?;
+        if bitlocker {
+            if fs_type != "ntfs" || size == 0 || !size.is_multiple_of(512) {
+                return Err(Status::invalid_argument(
+                    "BitLocker requires a sized read-only NTFS mount",
+                ));
+            }
+            mount_flags.extend(["nosuid".into(), "nodev".into(), "noexec".into()]);
+        }
+        // Only LUKS needs a local mapper. BitLocker is decrypted upstream.
+        let mut volume = self.volumes.lock(&req.volume_id, &req.target_path).await;
+        if volume
+            .published(luks)
+            .map_err(|e| Status::failed_precondition(e.to_string()))?
+        {
+            return Ok(Response::new(NodePublishVolumeResponse {}));
+        }
+        let mut env = if bitlocker {
+            vec![(
+                "UBLK_BLOB_URL".into(),
+                req.volume_context["templateBlobUrl"].clone(),
+            )]
+        } else {
+            self.child_env(&req.volume_context, &req.secrets, &req.volume_id)
+                .map_err(|e| Status::invalid_argument(format!("{e:#}")))?
+        };
 
         let volume_id = req.volume_id.clone();
         let target = req.target_path.clone();
@@ -378,8 +418,8 @@ impl Node for NodeService {
             .get("snapshot")
             .map(String::as_str)
             .unwrap_or("");
-        let device_read_only = !snapshot_id.is_empty();
-        let encrypted_instance = encrypted.then(|| encryption::instance(&volume_id, snapshot_id));
+        let device_read_only = bitlocker || !snapshot_id.is_empty();
+        let encrypted_instance = luks.then(|| encryption::instance(&volume_id, snapshot_id));
         let readonly = req.readonly || device_read_only;
         // Ephemeral overlay: when the StorageClass opts in (`overlay: "true"`),
         // present a *writable* merged view over the immutable snapshot by
@@ -408,7 +448,7 @@ impl Node for NodeService {
                 .get("overlayScratchDir")
                 .map(String::as_str)
                 .filter(|s| !s.is_empty());
-            if encrypted && scratch_base.is_none() {
+            if luks && scratch_base.is_none() {
                 return Err(Status::invalid_argument(
                     "encrypted overlays require an explicit overlayScratchDir on protected local storage",
                 ));
@@ -496,11 +536,11 @@ impl Node for NodeService {
         let state = self.state.clone();
         // The device + filesystem work is blocking; run it off the async runtime.
         let result = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-            if encrypted {
+            if mode != encryption::Mode::None {
                 encryption::check_memory(&state)?;
             }
-            volume.prepare(encrypted)?;
-            let raw_device = volume.attach(overlay_dirs.clone(), encrypted, || {
+            volume.prepare(luks)?;
+            let raw_device = volume.attach(overlay_dirs.clone(), luks, || {
                 // Build NBD listen address if NBD mode is enabled
                 let nbd_listen = if use_nbd {
                     // Allocate a unique free port per volume so multiple volumes
@@ -524,7 +564,7 @@ impl Node for NodeService {
                     Default::default()
                 };
 
-                let child = mount::spawn_device(size, &env, nbd_listen.clone())?;
+                let child = mount::spawn_device(size, &env, nbd_listen.clone(), bitlocker.then_some(node_id.as_str()))?;
                 Ok((
                     child,
                     move |child: &mut std::process::Child| match nbd_listen {
@@ -537,7 +577,9 @@ impl Node for NodeService {
             let mut device = raw_device.clone();
             let outcome = (|| -> anyhow::Result<()> {
                 let mut formatted = false;
-                if encrypted {
+                if bitlocker {
+                    return mount::mount(&device, &target, "ntfs", &mount_flags, true);
+                } else if luks {
                     let (mapper, mkfs_pending) = encryption::open(
                         &raw_device,
                         &node_id,
@@ -826,6 +868,54 @@ mod tests {
         for name in ["disk?x=y", "disk#part", "other/../disk", "images//disk"] {
             ctx.insert("blob".into(), name.into());
             assert!(node.child_env(&ctx, &secrets, "id").is_err(), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn bitlocker_publish_rejects_mode_downgrade_or_snapshot_substitution() {
+        use super::{encryption, Node, NodePublishVolumeRequest};
+        use crate::csi::proto::{
+            volume_capability::{access_mode::Mode, AccessMode, AccessType},
+            VolumeCapability,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let node =
+            super::NodeService::new("worker".into(), Default::default(), dir.path()).unwrap();
+        let mut ctx = HashMap::from([
+            ("encryption".into(), "bitlocker".into()),
+            (
+                "templateBlobUrl".into(),
+                "https://acct.blob.core.windows.net/images/disk?snapshot=2026-01-01T00:00:00Z"
+                    .into(),
+            ),
+            ("snapshotPv".into(), "pv".into()),
+            ("size".into(), "4096".into()),
+        ]);
+        let (id, _) = encryption::bitlocker_snapshot(&ctx, "pv").unwrap();
+        for (key, value) in [
+            ("encryption", "none"),
+            ("encryption", "luks2"),
+            ("snapshotPv", "other"),
+        ] {
+            let old = ctx.insert(key.into(), value.into()).unwrap();
+            let req = NodePublishVolumeRequest {
+                volume_id: id.clone(),
+                volume_context: ctx.clone(),
+                volume_capability: Some(VolumeCapability {
+                    access_type: Some(AccessType::Mount(Default::default())),
+                    access_mode: Some(AccessMode {
+                        mode: Mode::MultiNodeReaderOnly as i32,
+                    }),
+                }),
+                target_path: dir.path().join("target").to_str().unwrap().into(),
+                ..Default::default()
+            };
+            let err = node
+                .node_publish_volume(tonic::Request::new(req))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), tonic::Code::InvalidArgument);
+            ctx.insert(key.into(), old);
         }
     }
 

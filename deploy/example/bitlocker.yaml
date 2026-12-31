@@ -1,0 +1,65 @@
+# Set up the gateway and StorageClass first: examples/bitlocker/README.md.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: windows-image
+spec:
+  accessModes: [ReadOnlyMany]
+  storageClassName: windows-golden
+  resources:
+    requests:
+      storage: 1Gi # Must not exceed the snapshot size.
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: windows-readers
+spec:
+  replicas: 2
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: windows-reader
+  template:
+    metadata:
+      labels:
+        app: windows-reader
+    spec:
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchFields:
+                  - key: metadata.name
+                    operator: In
+                    values: [worker-01]
+              - matchFields:
+                  - key: metadata.name
+                    operator: In
+                    values: [worker-02]
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app: windows-reader
+              topologyKey: kubernetes.io/hostname
+      containers:
+        - name: reader
+          image: busybox:1.36
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              awk '$2 == "/data" && $4 ~ /(^|,)ro(,|$)/ {print; found=1} END {exit !found}' /proc/mounts
+              ls -A /data >/dev/null
+              echo "Read-only directory listing succeeded"
+              exec sleep 3600
+          volumeMounts:
+            - name: windows
+              mountPath: /data
+              readOnly: true
+      volumes:
+        - name: windows
+          persistentVolumeClaim:
+            claimName: windows-image
+            readOnly: true

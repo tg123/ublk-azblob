@@ -181,6 +181,11 @@ enum Command {
         #[arg(long, hide = true)]
         csi_wait_for_journal: bool,
 
+        /// Read an NTFS snapshot through the TPM-authorized BitLocker gateway.
+        #[cfg(feature = "csi")]
+        #[arg(long, conflicts_with_all = ["create", "nbd", "coordination"])]
+        bitlocker_node: Option<String>,
+
         /// Device size in bytes (must be a multiple of 512).
         #[arg(long, env = "UBLK_DEV_SIZE")]
         size: u64,
@@ -497,6 +502,10 @@ enum Command {
     #[cfg(feature = "csi")]
     KeyBroker(keys::BrokerArgs),
 
+    /// Serve a read-only BitLocker mapping to approved TPMs over TLS.
+    #[cfg(feature = "csi")]
+    BitlockerGateway(keys::bitlocker::GatewayArgs),
+
     /// Run the Kubernetes CSI driver (Container Storage Interface gRPC server).
     ///
     /// Lets a Kubernetes PersistentVolumeClaim be backed by an Azure Page Blob
@@ -609,6 +618,14 @@ async fn main() -> anyhow::Result<()> {
 
     match cli.command {
         #[cfg(feature = "csi")]
+        Command::BitlockerGateway(ref args) => {
+            keys::bitlocker::serve(
+                args,
+                cli.blob_url.as_deref().context("expected --blob-url")?,
+            )
+            .await?;
+        }
+        #[cfg(feature = "csi")]
         Command::KeyBroker(ref args) => {
             let identity = auth::build_token_credential(&build_auth(&cli, "", None)?)?
                 .context("key-broker requires Entra authentication; use --msi in Azure")?;
@@ -617,6 +634,8 @@ async fn main() -> anyhow::Result<()> {
         Command::Run {
             #[cfg(feature = "csi")]
             csi_wait_for_journal,
+            #[cfg(feature = "csi")]
+            ref bitlocker_node,
             size,
             create,
             nr_queues,
@@ -651,6 +670,26 @@ async fn main() -> anyhow::Result<()> {
             let shutdown_receipt = csi_wait_for_journal
                 .then(|| csi::mount::wait_for_journal(std::io::stdin().lock()))
                 .transpose()?;
+            // Never route decrypted blocks through the Azure disk cache or
+            // the unauthenticated NBD listener.
+            #[cfg(feature = "csi")]
+            if let Some(node) = bitlocker_node {
+                let image = cli.blob_url.as_deref().context("expected --blob-url")?;
+                let backend = keys::bitlocker::Image::connect(image, node, size).await?;
+                let cfg = ublk_target::UblkConfig {
+                    dev_size: size,
+                    nr_queues,
+                    queue_depth,
+                    id,
+                    read_only: true,
+                    ..Default::default()
+                };
+                ublk_target::run_ublk_target(Arc::new(backend), cfg).await?;
+                if let Some(receipt) = shutdown_receipt {
+                    receipt.complete()?;
+                }
+                return Ok(());
+            }
             let loc = cli.location()?;
             let auth = build_auth(&cli, &loc.account, loc.sas.as_deref())?;
             // Read-only is derived solely from selecting a snapshot: a snapshot

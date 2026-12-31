@@ -109,8 +109,9 @@ A single image is shared by the controller and node plugins.
 
 Encryption is **off by default**. Upgrade the controller and all node plugins before
 enabling it on a new StorageClass. Older nodes do not understand the encryption
-parameter. This is not an in-place migration of existing disks. The standalone
-`run` command still exposes the raw (encrypted) device.
+parameter. This is not an in-place migration of existing disks. By default,
+`run` exposes the raw (encrypted) device. For existing Windows images see
+[read-only BitLocker NTFS](#read-only-bitlocker-ntfs).
 
 The CSI node opens LUKS2 **above** ublk or NBD. The page blob and local block
 cache contain ciphertext. A new volume gets a random 32-byte unlock secret and
@@ -293,6 +294,87 @@ device servers. It leaves mounted devices alone. Drain workloads before
 replacing the plugin: the container runtime can still kill child processes
 at the end of the termination grace period.
 
+### Read-only BitLocker NTFS
+
+See the [two-worker example](../../examples/bitlocker/) for gateway approvals,
+Helm values and a shared PVC with two reader pods.
+
+Use `encryption: bitlocker` for **one shared, immutable NTFS volume**. A
+trusted gateway holds the unlocked mapping. Each worker has a different
+non-exportable TPM attestation key, not a BitLocker password, `.BEK` file or
+volume key. A fresh quote authorizes one TLS stream for the exact snapshot
+URL. The gateway returns blocks, not a reusable token. Adding nodes changes
+the approval file, not the image. This path does not use the LUKS key broker.
+
+1. On the gateway host, expose a snapshot of a raw BitLocker **partition**
+   (not a partitioned disk or a VHDX container). Use a cleanly unmounted NTFS
+   image. Keep `run` alive and use its actual device name in the next step.
+
+   ```sh
+   image='https://acct.blob.core.windows.net/images/windows?snapshot=2026-01-02T03:04:05.0Z'
+   ublk-azblob --msi --blob-url "$image" run --size 0
+   ```
+
+2. Unlock **only on the gateway** using an existing supported protector.
+   For example, enter the volume password at the cryptsetup prompt. No
+   recovery password is required if the image has a supported alternative.
+   The gateway checks for a read-only `CRYPT-BITLK-` mapping and an NTFS
+   boot sector. The operator is responsible for pairing the correct mapping
+   with the URL; the device itself cannot prove its Azure origin.
+
+   ```sh
+   cryptsetup open --type bitlk --readonly /dev/ublkb0 shared-ntfs
+   ublk-azblob --blob-url "$image" bitlocker-gateway \
+     --device /dev/mapper/shared-ntfs --listen 0.0.0.0:8443 \
+     --tls-cert /run/tls/fullchain.pem --tls-key /run/tls/key.pem \
+     --approval-file /etc/ublk/images.json
+   ```
+
+   Run one gateway per image with end-to-end TLS and restrict network access
+   to the workers. Use the [TPM enrollment procedure](#1-enroll-the-node)
+   above. Create a separate JSON approval file with one entry per worker;
+   `volumes` here contains the **full HTTPS snapshot URL**, without a SAS:
+
+   ```json
+   [
+     {
+       "node": "worker-01",
+       "volumes": ["https://acct.blob.core.windows.net/images/windows?snapshot=2026-01-02T03:04:05.0Z"],
+       "ak_der": "BASE64_PKCS1_DER",
+       "pcr_digest": "BASE64_SHA256_FROM_ENROLLMENT"
+     }
+   ]
+   ```
+
+3. Configure the node pool's gateway and request a `ReadOnlyMany` filesystem
+   PVC. Set `readOnly: true` on the pod's volume mount. The controller needs
+   Azure read access to stat the snapshot. The chart does not pass the Azure
+   secret to the node for this class. The same local memory-encryption check
+   as LUKS applies by default.
+
+   ```yaml
+   node:
+     useNbd: false
+     encryption:
+       bitlockerGateway: https://images.example.org:8443
+       bitlockerCaFile: ""  # WebPKI, or a mounted PEM path
+       akHandle: "0x81010002"
+   storageClass:
+     parameters:
+       encryption: bitlocker
+       templateBlobFsType: ntfs
+       templateBlobUrl: 'https://acct.blob.core.windows.net/images/windows?snapshot=2026-01-02T03:04:05.0Z'
+   ```
+
+Workers expose read-only ublk and mount NTFS with `ro,nosuid,nodev,noexec`.
+No NBD, disk cache, overlay, repair, formatting or fallback to Azure is used.
+Every uncached read depends on the gateway. An authorized node can copy all
+plaintext blocks, including free space. Restrict PVC access, protect the
+gateway and workers, and secure swap and crash dumps. Removing an approval
+blocks new streams, **not live reads**. To terminate all access, stop the
+gateway, close `shared-ntfs` with `cryptsetup close`, then stop the backing
+`run` process. This cannot recall data already read.
+
 ### Recovering an interrupted or failed final flush
 
 A missing shutdown receipt after a crash or reboot is **not proof of a failed
@@ -389,6 +471,7 @@ to the logical CPU count.
 | `storageClass.parameters.container` | Container name (supports variables) | `ublk-azblob-volumes` |
 | `storageClass.parameters.blobPathTemplate` | Blob path template | `${pvc.namespace}/volumes/${pv.name}` |
 | `storageClass.parameters.newBlobFsType` | Filesystem to format a freshly-provisioned blob (formattable profiles: ext2/3/4, xfs, btrfs) | `ext4` |
+| `storageClass.parameters.encryption` | `none`, `luks2`, or `bitlocker` (read-only NTFS snapshot via `node.encryption.bitlockerGateway`) | `none` |
 | `storageClass.parameters.templateBlobFsType` | Filesystem the node mounts a `templateBlobUrl` image as (template only; never reformatted; image-only types squashfs/ntfs work out of the box, `zfs` needs a custom image with the ZFS kernel module + zfsutils-linux) | `""` |
 | `storageClass.parameters.templateBlobMountArgsOverwrite` | Advanced: override the built-in mount options of the `templateBlobFsType` profile (template only; comma/space-separated) | `""` |
 | `storageClass.parameters.overlay` | Ephemeral overlay over an immutable snapshot template: mount the snapshot read-only as the overlayfs lower and stack a writable node-local upper, so pod writes are kept local and discarded on unpublish (never reach/copy the golden image). Snapshot `templateBlobUrl` only; rejected on writable volumes; needs the `overlay` kernel filesystem | `""` |

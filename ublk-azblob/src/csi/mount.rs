@@ -114,6 +114,7 @@ pub fn spawn_device(
     size: u64,
     env: &[(String, String)],
     nbd_listen: Option<String>,
+    bitlocker_node: Option<&str>,
 ) -> anyhow::Result<Child> {
     let exe = std::env::current_exe().context("resolve current executable")?;
     let mut cmd = Command::new(exe);
@@ -124,6 +125,10 @@ pub fn spawn_device(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+
+    if let Some(node) = bitlocker_node {
+        cmd.arg("--bitlocker-node").arg(node);
+    }
 
     if let Some(ref listen) = nbd_listen {
         info!(listen = %listen, "spawning NBD server");

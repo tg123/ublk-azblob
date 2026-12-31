@@ -62,10 +62,12 @@ controller:
 
 # Node DaemonSet configuration
 node:
-  # Used only by StorageClasses with encryption: luks2.
+  # Trusted endpoints are configured on the node, never selected by a PVC.
   encryption:
     broker: "" # https://broker.example.com:8443
     caFile: "" # optional mounted PEM file, otherwise public WebPKI roots
+    bitlockerGateway: "" # https://images.example.com:8443 (ublk only)
+    bitlockerCaFile: "" # optional mounted PEM file
     akHandle: "0x81010002" # persistent TPM2 RSA attestation key
     requireMemoryEncryption: true # active AMD SME or Intel TME
   # Use NBD (Network Block Device) instead of ublk (for older kernels)
@@ -211,6 +213,9 @@ storageClass:
     newBlobFsType: ext4
     # Opt in to TPM-authorized LUKS2 backed by the Azure key broker.
     # encryption: luks2
+    # Or share a read-only NTFS snapshot via node.encryption.bitlockerGateway.
+    # Requires templateBlobUrl with ?snapshot= and a ReadOnlyMany PVC.
+    # encryption: bitlocker
 
     # Run fsck before mounting an already-formatted, writable volume.
     #   - "false"/"off" (default): never run fsck

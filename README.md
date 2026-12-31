@@ -13,6 +13,9 @@ page blob. Written in Rust on a thin, version-pinned Azure SDK boundary.
 - **Single-writer safety** — Azure blob lease, plus an optional Kubernetes lease for take-over.
 - **Optional CSI encryption** — [LUKS2 with TPM-authorized key release](deploy/chart/README.md#encrypted-csi-volumes)
   from an Azure-hosted broker using Key Vault Premium or Managed HSM. Workers can run outside Azure.
+- **[Shared BitLocker NTFS snapshots](deploy/chart/README.md#read-only-bitlocker-ntfs)** —
+  a trusted gateway serves read-only blocks to TPM-approved ublk workers without
+  distributing BitLocker credentials.
 
 See [Architecture and design](#architecture-and-design) below for the full design.
 
@@ -620,6 +623,7 @@ codebase uses.  Rationale:
 
 - **[deploy/chart/README.md](deploy/chart/README.md)** — Helm chart values.
 - **[examples/quickstart/](examples/quickstart/)** — the Docker Compose demo.
+- **[examples/bitlocker/](examples/bitlocker/)** — two TPM-approved workers sharing one read-only NTFS snapshot.
 
 ## License
 

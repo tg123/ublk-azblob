@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use tonic::{Request, Response, Status};
 use tracing::{error, info, instrument};
 
+use super::encryption::{self, Mode};
 use super::proto::controller_server::Controller;
 use super::proto::{
     controller_service_capability::{rpc::Type as RpcType, Rpc, Type as CapType},
@@ -213,8 +214,57 @@ impl Controller for ControllerService {
             .as_ref()
             .map(|c| c.required_bytes)
             .unwrap_or(0);
-        let encrypted = super::encryption::enabled(&req.parameters)
+        let mode = encryption::mode(&req.parameters)
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        if mode == Mode::BitLocker {
+            encryption::bitlocker_capabilities(&req.volume_capabilities)
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            let (volume_id, tmpl) = encryption::bitlocker_snapshot(&req.parameters, &req.name)
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            if super::account_endpoint(&self.config, &tmpl.account).trim_end_matches('/')
+                != tmpl.service_url
+            {
+                return Err(Status::invalid_argument(
+                    "BitLocker snapshot must match the configured storage endpoint",
+                ));
+            }
+            let source = build_template_backend(&self.config, &tmpl, &req.secrets)
+                .map_err(|e| Status::internal(format!("build template backend: {e:#}")))?;
+            let size = source
+                .size()
+                .await
+                .map_err(|e| Status::internal(format!("stat BitLocker snapshot: {e:#}")))?;
+            if size == 0
+                || !size.is_multiple_of(512)
+                || size < requested.max(0) as u64
+                || req
+                    .capacity_range
+                    .is_some_and(|r| r.limit_bytes > 0 && size > r.limit_bytes as u64)
+            {
+                return Err(Status::out_of_range(
+                    "BitLocker snapshot outside requested capacity",
+                ));
+            }
+            return Ok(Response::new(CreateVolumeResponse {
+                volume: Some(Volume {
+                    capacity_bytes: size as i64,
+                    volume_id,
+                    volume_context: [
+                        ("encryption".into(), "bitlocker".into()),
+                        (
+                            PARAM_TEMPLATE_BLOB_URL.into(),
+                            req.parameters[PARAM_TEMPLATE_BLOB_URL].clone(),
+                        ),
+                        (PARAM_TEMPLATE_BLOB_FS_TYPE.into(), "ntfs".into()),
+                        ("snapshotPv".into(), req.name),
+                        ("size".into(), size.to_string()),
+                    ]
+                    .into(),
+                    ..Default::default()
+                }),
+            }));
+        }
+        let encrypted = mode == Mode::Luks2;
         // round_up_512 has a one-sector minimum. Do not turn an omitted
         // capacity into a successful allocation for an empty new LUKS disk.
         if encrypted
@@ -500,7 +550,9 @@ impl Controller for ControllerService {
         if req.volume_id.is_empty() {
             return Err(Status::invalid_argument("volume id is required"));
         }
-        if super::snapshot_handle(&req.volume_id) {
+        if super::snapshot_handle(&req.volume_id)
+            || req.volume_id.starts_with(encryption::BITLOCKER_PREFIX)
+        {
             return Ok(Response::new(DeleteVolumeResponse {}));
         }
         let (read_only, account, container, blob) = parse_volume_id(&req.volume_id)
@@ -549,7 +601,14 @@ impl Controller for ControllerService {
         request: Request<ValidateVolumeCapabilitiesRequest>,
     ) -> Result<Response<ValidateVolumeCapabilitiesResponse>, Status> {
         let req = request.into_inner();
-        // We support any access mode / mount capability the caller asks for.
+        if req.volume_id.starts_with(encryption::BITLOCKER_PREFIX) {
+            if let Err(e) = encryption::bitlocker_capabilities(&req.volume_capabilities) {
+                return Ok(Response::new(ValidateVolumeCapabilitiesResponse {
+                    confirmed: None,
+                    message: e.to_string(),
+                }));
+            }
+        }
         Ok(Response::new(ValidateVolumeCapabilitiesResponse {
             confirmed: Some(Confirmed {
                 volume_context: req.volume_context,
@@ -642,14 +701,23 @@ mod tests {
     #[tokio::test]
     async fn deleting_opaque_snapshot_does_not_require_blob_access() {
         let controller = ControllerService::new(DriverConfig::default());
-        let request = DeleteVolumeRequest {
-            volume_id: crate::csi::encrypted_snapshot_id("account/container/disk", "pv", "snap"),
-            ..Default::default()
-        };
-        controller
-            .delete_volume(Request::new(request))
-            .await
-            .unwrap();
+        for volume_id in [
+            crate::csi::encrypted_snapshot_id("account/container/disk", "pv", "snap"),
+            format!(
+                "{}{}",
+                encryption::BITLOCKER_PREFIX,
+                encryption::instance("image", "pv")
+            ),
+        ] {
+            let request = DeleteVolumeRequest {
+                volume_id,
+                ..Default::default()
+            };
+            controller
+                .delete_volume(Request::new(request))
+                .await
+                .unwrap();
+        }
     }
 
     #[tokio::test]
