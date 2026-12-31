@@ -1,4 +1,4 @@
-//! LUKS sits above the raw ublk/NBD device, including its disk cache.
+//! LUKS sits above the raw device. BitLocker stays on the trusted gateway.
 use crate::keys;
 use anyhow::{bail, ensure, Context, Result};
 use base64::{
@@ -79,12 +79,63 @@ pub fn instance(volume: &str, snapshot: &str) -> String {
     )
 }
 
-pub fn enabled(ctx: &HashMap<String, String>) -> Result<bool> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    None,
+    Luks2,
+    BitLocker,
+}
+
+pub fn mode(ctx: &HashMap<String, String>) -> Result<Mode> {
     match ctx.get("encryption").map(String::as_str) {
-        None | Some("none") => Ok(false),
-        Some("luks2") => Ok(true),
-        _ => bail!("encryption must be none or luks2"),
+        None | Some("none") => Ok(Mode::None),
+        Some("luks2") => Ok(Mode::Luks2),
+        Some("bitlocker") => Ok(Mode::BitLocker),
+        _ => bail!("encryption must be none, luks2 or bitlocker"),
     }
+}
+
+pub const BITLOCKER_PREFIX: &str = "ro:bitlk:";
+
+pub fn bitlocker_capabilities(caps: &[super::proto::VolumeCapability]) -> Result<()> {
+    use super::proto::volume_capability::{access_mode::Mode, AccessType};
+    ensure!(!caps.is_empty(), "BitLocker requires a reader-only mount");
+    for cap in caps {
+        let Some(AccessType::Mount(mount)) = &cap.access_type else {
+            bail!("BitLocker requires a filesystem mount");
+        };
+        ensure!(
+            matches!(
+                cap.access_mode.as_ref().map(|m| m.mode()),
+                Some(Mode::SingleNodeReaderOnly | Mode::MultiNodeReaderOnly)
+            ) && matches!(mount.fs_type.as_str(), "" | "ntfs")
+                && mount.mount_flags.iter().flat_map(|s| s.split(',')).all(|s|
+                    matches!(s, "ro" | "nosuid" | "nodev" | "noexec" | "noatime")
+                ),
+            "BitLocker supports only reader-only NTFS mounts with ro,nosuid,nodev,noexec,noatime options"
+        );
+    }
+    Ok(())
+}
+
+pub fn bitlocker_snapshot(
+    ctx: &HashMap<String, String>,
+    pv: &str,
+) -> Result<(String, crate::bloburl::TemplateBlobRef)> {
+    let image = ctx
+        .get("templateBlobUrl")
+        .context("BitLocker requires templateBlobUrl")?;
+    let tmpl = keys::bitlocker::validate_snapshot(image)?;
+    ensure!(!pv.is_empty(), "missing snapshot PV");
+    ensure!(
+        ctx.get("templateBlobFsType").is_none_or(|fs| fs == "ntfs")
+            && ctx.get("overlay").is_none_or(|s| s == "false" || s == "0")
+            && !ctx.contains_key("templateBlobMountArgsOverwrite")
+            && !ctx.contains_key("initializeLuks")
+            && !ctx.contains_key("fromTemplate"),
+        "BitLocker requires read-only NTFS without overlays, initialization or mount overrides"
+    );
+    Ok((format!("{BITLOCKER_PREFIX}{}", instance(image, pv)), tmpl))
 }
 
 pub fn backing_size(size: u64) -> Result<u64> {
@@ -472,9 +523,9 @@ mod tests {
     #[test]
     fn encrypted_capacity_and_modes() {
         let mut ctx = HashMap::new();
-        assert!(!enabled(&ctx).unwrap());
+        assert!(mode(&ctx).unwrap() == Mode::None);
         ctx.insert("encryption".into(), "luks".into());
-        assert!(enabled(&ctx).is_err());
+        assert!(mode(&ctx).is_err());
         assert_eq!(
             usable_size(backing_size(4096).unwrap(), true).unwrap(),
             4096
@@ -484,6 +535,56 @@ mod tests {
         assert!(usable_size(HEADER, true).is_err());
         assert_ne!(instance("ro:a/c/b", "1"), instance("ro:a/c/b", "2"));
         assert_ne!(instance("a/c/b", ""), instance("ro:a/c/b", "1"));
+    }
+
+    #[test]
+    fn bitlocker_binds_snapshot_and_pv_and_rejects_writable_options() {
+        let mut ctx = HashMap::from([(
+            "templateBlobUrl".into(),
+            "https://acct.blob.core.windows.net/images/disk?snapshot=2026-01-02T03:04:05Z".into(),
+        )]);
+        let (id, _) = bitlocker_snapshot(&ctx, "pv").unwrap();
+        assert_ne!(id, bitlocker_snapshot(&ctx, "other").unwrap().0);
+        let other_snapshot = ctx["templateBlobUrl"].replace("2026", "2025");
+        ctx.insert("templateBlobUrl".into(), other_snapshot);
+        assert_ne!(id, bitlocker_snapshot(&ctx, "pv").unwrap().0);
+        for (key, value) in [
+            ("overlay", "true"),
+            ("templateBlobFsType", "ext4"),
+            ("templateBlobMountArgsOverwrite", "rw"),
+            ("initializeLuks", "true"),
+            ("fromTemplate", "true"),
+        ] {
+            ctx.insert(key.into(), value.into());
+            assert!(bitlocker_snapshot(&ctx, "pv").is_err(), "{key}");
+            ctx.remove(key);
+        }
+    }
+
+    #[test]
+    fn bitlocker_accepts_only_reader_ntfs_capabilities() {
+        use crate::csi::proto::{
+            volume_capability::{access_mode::Mode, AccessMode, AccessType, MountVolume},
+            VolumeCapability,
+        };
+        let cap = |mode: Mode, fs: &str, opts: &str| VolumeCapability {
+            access_type: Some(AccessType::Mount(MountVolume {
+                fs_type: fs.into(),
+                mount_flags: vec![opts.into()],
+                ..Default::default()
+            })),
+            access_mode: Some(AccessMode { mode: mode as i32 }),
+        };
+        let reader = cap(Mode::MultiNodeReaderOnly, "ntfs", "ro,noexec");
+        bitlocker_capabilities(std::slice::from_ref(&reader)).unwrap();
+        for invalid in [
+            cap(Mode::MultiNodeMultiWriter, "ntfs", "ro"),
+            cap(Mode::SingleNodeReaderOnly, "ext4", "ro"),
+            cap(Mode::MultiNodeReaderOnly, "ntfs", "ro,rw"),
+            VolumeCapability::default(),
+        ] {
+            assert!(bitlocker_capabilities(&[reader.clone(), invalid]).is_err());
+        }
     }
 
     #[test]

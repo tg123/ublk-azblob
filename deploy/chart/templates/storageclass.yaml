@@ -27,8 +27,12 @@ provisioner: {{ .Values.driver.name }}
 parameters:
   csi.storage.k8s.io/provisioner-secret-name: {{ include "ublk-azblob-csi.secretName" . | quote }}
   csi.storage.k8s.io/provisioner-secret-namespace: {{ include "ublk-azblob-csi.secretNamespace" . | quote }}
+  {{- if eq (default "" (default dict .Values.storageClass.parameters).encryption) "bitlocker" }}
+  csi.storage.k8s.io/fstype: ntfs
+  {{- else }}
   csi.storage.k8s.io/node-publish-secret-name: {{ include "ublk-azblob-csi.secretName" . | quote }}
   csi.storage.k8s.io/node-publish-secret-namespace: {{ include "ublk-azblob-csi.secretNamespace" . | quote }}
+  {{- end }}
   {{- with .Values.storageClass.parameters }}
   {{- if hasKey . "encryption" }}
   encryption: {{ .encryption | quote }}
@@ -88,8 +92,12 @@ provisioner: {{ $.Values.driver.name }}
 parameters:
   csi.storage.k8s.io/provisioner-secret-name: {{ include "ublk-azblob-csi.secretName" $ }}
   csi.storage.k8s.io/provisioner-secret-namespace: {{ include "ublk-azblob-csi.secretNamespace" $ }}
+  {{- if eq (default "" (default dict .parameters).encryption) "bitlocker" }}
+  csi.storage.k8s.io/fstype: ntfs
+  {{- else }}
   csi.storage.k8s.io/node-publish-secret-name: {{ include "ublk-azblob-csi.secretName" $ }}
   csi.storage.k8s.io/node-publish-secret-namespace: {{ include "ublk-azblob-csi.secretNamespace" $ }}
+  {{- end }}
   {{- with .parameters }}
   {{- if hasKey . "encryption" }}
   encryption: {{ .encryption | quote }}

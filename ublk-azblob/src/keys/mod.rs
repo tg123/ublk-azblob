@@ -1,5 +1,6 @@
 //! TPM-gated key release. Only the broker talks to Azure Key Vault.
 mod attestation;
+pub mod bitlocker;
 #[cfg(test)]
 mod tests;
 mod vault;

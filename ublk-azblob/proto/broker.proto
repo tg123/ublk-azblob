@@ -42,3 +42,21 @@ message Enrollment {
   bytes ak_der = 1;     // RSA public key, PKCS#1 DER
   bytes pcr_digest = 2; // SHA256(PCR0 || PCR2 || PCR4 || PCR7), SHA256 bank
 }
+
+// Separate from key release. The gateway challenges each new TLS stream,
+// acknowledges its TPM proof with the image size, then serves reads in order.
+service BitLocker {
+  rpc Read(stream ImageRequest) returns (stream ImageReply);
+}
+
+message ImageRequest {
+  Proof proof = 1; // first request only
+  uint64 offset = 2;
+  uint32 length = 3;
+}
+
+message ImageReply {
+  bytes nonce = 1;
+  uint64 size = 2;
+  bytes data = 3;
+}
